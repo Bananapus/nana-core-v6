@@ -863,6 +863,44 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
         }
     }
 
+    /// @notice Retries several held payouts of one project and token in one call.
+    /// @dev Each split follows `processHeldPayoutOf`; one recipient that still fails reverts the whole call. Fees
+    /// across all delivered splits are aggregated and taken once after the loop.
+    /// @param projectId The ID of the project the payouts are from.
+    /// @param token The token of the payouts.
+    /// @param splits The held splits, as emitted in `HoldSplit`.
+    function processHeldPayoutsOf(uint256 projectId, address token, JBSplit[] calldata splits) external override {
+        address caller = _msgSender();
+        uint256 totalFeeEligibleAmount;
+
+        for (uint256 i; i < splits.length;) {
+            totalFeeEligibleAmount += JBPayoutSplitGroupLib.processHeldPayout({
+                heldPayoutOf: heldPayoutOf,
+                totalHeldPayoutOf: _totalHeldPayoutOf,
+                projectId: projectId,
+                token: token,
+                split: splits[i],
+                caller: caller
+            });
+            unchecked {
+                ++i;
+            }
+        }
+
+        // Reconcile fee-free surplus after the held payouts settle (and any partial-pull refunds return to balance).
+        _capFeeFreeSurplus({projectId: projectId, token: token});
+
+        if (totalFeeEligibleAmount != 0) {
+            _takeFeeFrom({
+                projectId: projectId,
+                token: token,
+                amount: totalFeeEligibleAmount,
+                beneficiary: _ownerOf(projectId),
+                shouldHoldFees: false
+            });
+        }
+    }
+
     /// @notice Distributes funds from a project's balance to its payout split recipients, up to the current ruleset's
     /// payout limit. Anyone can call this on behalf of any project.
     /// @dev If splits don't add up to 100%, the remainder goes to the project owner. A wildcard split (no hook,
