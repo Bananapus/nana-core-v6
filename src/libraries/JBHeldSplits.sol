@@ -35,6 +35,24 @@ library JBHeldSplits {
 
     error JBHeldSplits_NothingHeld(uint256 projectId, address token, bytes32 splitHash);
 
+    /// @notice Copies at most 256 bytes of the current return data buffer so a reverting callee cannot
+    /// return-data-bomb the caller or bloat emitted `HoldSplit` logs.
+    /// @dev Must remain `internal` so it is inlined at the call site without a `DELEGATECALL` that would overwrite
+    /// `returndata`.
+    /// @return reason Up to the first 256 bytes of the current return data buffer.
+    function boundedRevertData() internal pure returns (bytes memory reason) {
+        assembly {
+            let size := returndatasize()
+            if gt(size, 256) { size := 256 }
+            let padded := and(add(size, 0x1f), not(0x1f))
+            reason := mload(0x40)
+            mstore(reason, size)
+            if padded { mstore(add(reason, padded), 0) }
+            returndatacopy(add(reason, 0x20), 0, size)
+            mstore(0x40, add(add(reason, 0x20), padded))
+        }
+    }
+
     /// @notice Holds a split's share.
     /// @param heldOf The caller's held share ledger.
     /// @param projectId The ID of the project the share is from.

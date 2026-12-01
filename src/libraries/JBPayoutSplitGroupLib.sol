@@ -287,7 +287,8 @@ library JBPayoutSplitGroupLib {
             // that reduced denominator, not an independent fee parameter. Round each split's fee basis down to
             // it so aggregation cannot charge more than per-split floors.
             feeEligible = feeBasis - (feeBasis % 40);
-        } catch (bytes memory failureReason) {
+        } catch {
+            bytes memory failureReason = JBHeldSplits.boundedRevertData();
             holdPayout({
                 heldPayoutOf: heldPayoutOf,
                 projectId: projectId,
@@ -337,9 +338,14 @@ library JBPayoutSplitGroupLib {
             // Get a reference to the split being iterated on.
             JBSplit memory split = payoutSplits[i];
 
-            // A direct split with no beneficiary pays the caller. Resolve it now so the split that is paid, held
-            // and emitted is the same one, and a held payout can never be redirected to whoever retries it.
-            if (split.hook == IJBSplitHook(address(0)) && split.beneficiary == address(0)) {
+            // A split with no hook and no beneficiary pays the caller unless it adds to a project's balance (which
+            // ignores `beneficiary`). Resolve it now so the split that is paid, held and emitted is the same one, a
+            // held payout can never be redirected to whoever retries it, and `preferAddToBalance` splits do not
+            // fragment their held split hash across callers.
+            if (
+                split.hook == IJBSplitHook(address(0)) && split.beneficiary == address(0)
+                    && !(split.projectId != 0 && split.preferAddToBalance)
+            ) {
                 split.beneficiary = payable(caller);
             }
 

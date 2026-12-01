@@ -67,8 +67,10 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
     /// @notice Thrown when transferring credits while the current ruleset pauses credit transfers.
     error JBController_CreditTransfersPaused(uint256 projectId, uint256 rulesetId);
 
+    /// @notice Thrown when migrating a project that still has held reserved tokens.
+    error JBController_HeldReservedTokens(uint256 heldReservedTokenBalance);
+
     /// @notice Thrown when the cash out tax rate exceeds the allowed maximum.
-    error JBController_HeldReservedTokensStillFailing(uint256 projectId, address token, bytes32 splitHash);
     error JBController_InvalidCashOutTaxRate(uint256 rate, uint256 limit);
 
     /// @notice Thrown when the native value sent does not equal the required creation fee.
@@ -165,11 +167,15 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
     /// can retry with `processHeldReservedTokensOf`. A failed split is never burned or redirected, so the gas a
     /// caller picks cannot change who the tokens belong to.
     /// @custom:param projectId The ID of the project the tokens belong to.
-    /// @custom:param token The project's ERC-20 at the time the tokens were held.
+    /// @custom:param token The project's ERC-20 at the time the tokens were held, or the zero address for credits.
     /// @custom:param splitHash The hash of the held split.
     mapping(uint256 projectId => mapping(address token => mapping(bytes32 splitHash => uint256 tokenCount)))
         public
         override heldReservedTokensOf;
+
+    /// @notice The total number of reserved tokens currently held across all splits for a project.
+    /// @custom:param projectId The ID of the project.
+    mapping(uint256 projectId => uint256) public override totalHeldReservedTokensOf;
 
     /// @notice The metadata URI for each project. This is typically an IPFS hash, optionally with an `ipfs://` prefix.
     /// @custom:param projectId The ID of the project to get the metadata URI of.
@@ -441,6 +447,30 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
         }
     }
 
+    /// @notice Transfers reserved token credits to a split hook and invokes its `processSplitWith` callback atomically.
+    /// @dev Can only be called by this controller so a reverting hook rolls back the credit transfer.
+    /// @param projectId The ID of the project the credits belong to.
+    /// @param splitTokenCount The number of credits to transfer.
+    /// @param hook The split hook to transfer credits to and invoke.
+    /// @param context The split hook context passed to `processSplitWith`.
+    function executeProcessCreditSplitHook(
+        uint256 projectId,
+        uint256 splitTokenCount,
+        IJBSplitHook hook,
+        JBSplitHookContext calldata context
+    )
+        external
+    {
+        // Can only be called by this contract.
+        require(msg.sender == address(this));
+
+        TOKENS.transferCreditsFrom({
+            holder: address(this), projectId: projectId, recipient: address(hook), count: splitTokenCount
+        });
+
+        hook.processSplitWith(context);
+    }
+
     /// @notice Creates a Juicebox project in one transaction: mints the NFT, queues rulesets, and configures terminals.
     /// @dev Anyone can call this on behalf of any owner. This is a launch convenience, not owner authorization proof:
     /// frontends and operators must use the transaction sender, an explicit owner signature, or their own deployment
@@ -592,6 +622,11 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
 
         // Revert if there are pending reserved tokens that should be sent before migrating.
         if (pendingReservedTokenBalance != 0) revert JBController_PendingReservedTokens(pendingReservedTokenBalance);
+
+        // Revert if there are held reserved tokens that must be delivered before migrating, since retiring as
+        // controller revokes this contract's authority to transfer held credits or burn partial-pull remainders.
+        uint256 totalHeldReservedTokens = totalHeldReservedTokensOf[projectId];
+        if (totalHeldReservedTokens != 0) revert JBController_HeldReservedTokens(totalHeldReservedTokens);
     }
 
     /// @notice Mints new project tokens to a beneficiary. Optionally reserves a portion according to the ruleset's
@@ -717,13 +752,15 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
     }
 
     /// @notice Retries delivering reserved tokens that were held because their split recipient could not take them.
-    /// @dev Permissionless. A recipient that still fails reverts this call and the tokens stay held.
+    /// @dev Permissionless. A recipient that still fails reverts this call with its underlying revert reason and the
+    /// tokens stay held.
     /// @param projectId The ID of the project the tokens belong to.
-    /// @param token The project's ERC-20 at the time the tokens were held.
+    /// @param token The project's ERC-20 at the time the tokens were held, or the zero address for internal credits.
     /// @param split The held split, as emitted in `HoldSplit`.
     function processHeldReservedTokensOf(uint256 projectId, address token, JBSplit calldata split) external override {
-        (uint256 tokenCount, bytes32 splitHash) =
+        (uint256 tokenCount,) =
             JBHeldSplits.take({heldOf: heldReservedTokensOf, projectId: projectId, token: token, split: split});
+        totalHeldReservedTokensOf[projectId] -= tokenCount;
 
         _sendReservedTokensToSplit({
             projectId: projectId,
@@ -731,15 +768,8 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
             split: split,
             splitTokenCount: tokenCount,
             token: IJBToken(token),
-            messageSender: _msgSender()
+            propagateRevert: true
         });
-
-        // The same code re-holds a split that fails again. A retry must leave the ledger as it found it instead.
-        if (heldReservedTokensOf[projectId][token][splitHash] != 0) {
-            revert JBController_HeldReservedTokensStillFailing({
-                projectId: projectId, token: token, splitHash: splitHash
-            });
-        }
     }
 
     /// @notice Mints and distributes all pending reserved tokens to the project's reserved token split recipients.
@@ -1177,7 +1207,7 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
                     split: split,
                     splitTokenCount: splitTokenCount,
                     token: token,
-                    messageSender: messageSender
+                    propagateRevert: false
                 });
 
                 // Subtract the amount sent from the leftover.
@@ -1199,21 +1229,22 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
     }
 
     /// @notice Send one split's share of reserved tokens.
-    /// @dev A hook or terminal that reverts has its share held in `heldReservedTokensOf` for a later
-    /// `processHeldReservedTokensOf`.
+    /// @dev When `propagateRevert` is false, a hook or terminal that reverts has its share held in
+    /// `heldReservedTokensOf` for a later `processHeldReservedTokensOf`. When `propagateRevert` is true, reverts
+    /// propagate directly so retries surface the underlying error.
     /// @param projectId The ID of the project the split belongs to.
     /// @param groupId The ID of the split group.
     /// @param split The split to send to.
     /// @param splitTokenCount The number of tokens to send.
     /// @param token The project's token, or the zero address if it only has credits.
-    /// @param messageSender The original caller.
+    /// @param propagateRevert Whether to let hook and terminal reverts bubble instead of holding the split.
     function _sendReservedTokensToSplit(
         uint256 projectId,
         uint256 groupId,
         JBSplit memory split,
         uint256 splitTokenCount,
         IJBToken token,
-        address messageSender
+        bool propagateRevert
     )
         internal
     {
@@ -1225,16 +1256,6 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
 
         // If the split has a hook, call its `processSplitWith` function.
         if (split.hook != IJBSplitHook(address(0))) {
-            if (token != IJBToken(address(0))) {
-                // ERC-20: grant the hook an allowance and let it pull tokens via transferFrom.
-                IERC20(address(token)).forceApprove({spender: address(split.hook), value: splitTokenCount});
-            } else {
-                // Credits: send directly — there is no allowance mechanism for credits.
-                TOKENS.transferCreditsFrom({
-                    holder: address(this), projectId: projectId, recipient: address(split.hook), count: splitTokenCount
-                });
-            }
-
             JBSplitHookContext memory context = JBSplitHookContext({
                 token: address(token),
                 amount: splitTokenCount,
@@ -1244,42 +1265,66 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
                 split: split
             });
 
-            try split.hook.processSplitWith(context) {}
-            catch (bytes memory reason) {
-                if (token != IJBToken(address(0))) {
-                    // The hook's frame rolled back, so it pulled nothing: revoke the allowance and hold the whole
-                    // share for it instead of burning it.
-                    IERC20(address(token)).forceApprove({spender: address(split.hook), value: 0});
-                    _holdReservedTokens({
-                        projectId: projectId,
-                        token: address(token),
-                        split: split,
-                        tokenCount: splitTokenCount,
-                        reason: reason
-                    });
-                    return;
+            if (token != IJBToken(address(0))) {
+                // ERC-20: grant the hook an allowance and let it pull tokens via transferFrom.
+                IERC20(address(token)).forceApprove({spender: address(split.hook), value: splitTokenCount});
+
+                if (propagateRevert) {
+                    split.hook.processSplitWith(context);
+                } else {
+                    try split.hook.processSplitWith(context) {}
+                    catch {
+                        // The hook's frame rolled back, so it pulled nothing: revoke the allowance and hold the whole
+                        // share for it instead of burning it.
+                        bytes memory reason = JBHeldSplits.boundedRevertData();
+                        IERC20(address(token)).forceApprove({spender: address(split.hook), value: 0});
+                        _holdReservedTokens({
+                            projectId: projectId,
+                            token: address(token),
+                            split: split,
+                            tokenCount: splitTokenCount,
+                            reason: reason
+                        });
+                        return;
+                    }
                 }
 
-                // Credits were already transferred to the hook, so there is nothing left here to hold.
-                emit SplitHookReverted({
-                    projectId: projectId, hook: address(split.hook), reason: reason, caller: messageSender
-                });
-            }
-
-            // For ERC-20 tokens, burn any tokens the hook did not consume.
-            if (token != IJBToken(address(0))) {
+                // For ERC-20 tokens, burn any tokens the hook did not consume.
                 uint256 remaining =
                     IERC20(address(token)).allowance({owner: address(this), spender: address(split.hook)});
                 if (remaining > 0) {
                     IERC20(address(token)).forceApprove({spender: address(split.hook), value: 0});
                     TOKENS.burnFrom({holder: address(this), projectId: projectId, count: remaining});
                 }
+            } else if (propagateRevert) {
+                // Credits: no allowance mechanism exists, so transfer directly before invoking the hook.
+                TOKENS.transferCreditsFrom({
+                    holder: address(this), projectId: projectId, recipient: address(split.hook), count: splitTokenCount
+                });
+                split.hook.processSplitWith(context);
+            } else {
+                // Credits: wrap transfer and hook invocation in a self-call so a reverting hook rolls back the credit
+                // transfer atomically and the credits can be held for a retry.
+                try this.executeProcessCreditSplitHook({
+                    projectId: projectId, splitTokenCount: splitTokenCount, hook: split.hook, context: context
+                }) {}
+                catch {
+                    bytes memory reason = JBHeldSplits.boundedRevertData();
+                    _holdReservedTokens({
+                        projectId: projectId,
+                        token: address(0),
+                        split: split,
+                        tokenCount: splitTokenCount,
+                        reason: reason
+                    });
+                    return;
+                }
             }
             // If the split has a project ID, try to pay the project. If that fails, hold the tokens for the split.
         } else {
             // Pay the project using the split's beneficiary if one was provided. Otherwise, use the message
             // sender.
-            address beneficiary = split.beneficiary != address(0) ? split.beneficiary : messageSender;
+            address beneficiary = split.beneficiary != address(0) ? split.beneficiary : _msgSender();
 
             // Reserved token splits with no project ID mint directly to the beneficiary. A non-zero project ID
             // takes the "pay another project" path, which treats the reserved tokens as revenue for the
@@ -1305,10 +1350,16 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
                     _sendTokens({
                         projectId: projectId, tokenCount: splitTokenCount, recipient: beneficiary, token: token
                     });
+                } else if (propagateRevert) {
+                    this.executePayReservedTokenToTerminal({
+                        projectId: split.projectId,
+                        terminal: terminal,
+                        token: token,
+                        splitTokenCount: splitTokenCount,
+                        beneficiary: beneficiary,
+                        metadata: bytes(abi.encodePacked(projectId))
+                    });
                 } else {
-                    // Use the `projectId` in the pay metadata.
-                    bytes memory metadata = bytes(abi.encodePacked(projectId));
-
                     // Try to fulfill the payment. If it fails, hold the tokens for this split.
                     try this.executePayReservedTokenToTerminal({
                         projectId: split.projectId,
@@ -1316,9 +1367,10 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
                         token: token,
                         splitTokenCount: splitTokenCount,
                         beneficiary: beneficiary,
-                        metadata: metadata
+                        metadata: bytes(abi.encodePacked(projectId))
                     }) {}
-                    catch (bytes memory reason) {
+                    catch {
+                        bytes memory reason = JBHeldSplits.boundedRevertData();
                         _holdReservedTokens({
                             projectId: projectId,
                             token: address(token),
@@ -1340,7 +1392,7 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
 
     /// @notice Holds a split's reserved tokens in this contract until a retry delivers them.
     /// @param projectId The ID of the project the tokens belong to.
-    /// @param token The project's ERC-20.
+    /// @param token The project's ERC-20, or the zero address for internal credits.
     /// @param split The split the tokens are held for, with its beneficiary already resolved.
     /// @param tokenCount The number of tokens to hold.
     /// @param reason The reason the delivery reverted.
@@ -1353,6 +1405,8 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
     )
         internal
     {
+        totalHeldReservedTokensOf[projectId] += tokenCount;
+
         JBHeldSplits.hold({
             heldOf: heldReservedTokensOf,
             projectId: projectId,
