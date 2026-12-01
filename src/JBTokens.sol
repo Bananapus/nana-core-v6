@@ -94,6 +94,48 @@ contract JBTokens is JBControlled, IJBTokens {
     // ---------------------- external transactions ---------------------- //
     //*********************************************************************//
 
+    /// @notice Destroy a holder's ERC-20 tokens for a project without touching internal credits.
+    /// @dev Only a project's current controller can burn its tokens. Used when burning ERC-20 reserves so held internal
+    /// credits for the same project cannot be consumed first.
+    /// @param holder The address to burn ERC-20 tokens from.
+    /// @param projectId The ID of the project the burned tokens belong to.
+    /// @param count The number of ERC-20 tokens to burn.
+    function burnERC20From(
+        address holder,
+        uint256 projectId,
+        uint256 count
+    )
+        external
+        override
+        onlyControllerOf(projectId)
+    {
+        // Get a reference to the project's current token.
+        IJBToken token = tokenOf[projectId];
+
+        // The project must have a token contract attached.
+        if (token == IJBToken(address(0))) revert JBTokens_TokenNotFound({projectId: projectId});
+
+        // Get a reference to the amount of the project's current token the holder has in their wallet.
+        uint256 tokenBalance = token.balanceOf(holder);
+
+        // There must be enough ERC-20 tokens to burn.
+        if (count > tokenBalance) {
+            revert JBTokens_InsufficientTokensToBurn({count: count, tokenBalance: tokenBalance});
+        }
+
+        emit Burn({
+            holder: holder,
+            projectId: projectId,
+            count: count,
+            creditBalance: creditBalanceOf[holder][projectId],
+            tokenBalance: tokenBalance,
+            caller: msg.sender
+        });
+
+        // Burn only the ERC-20 tokens.
+        token.burn({account: holder, amount: count});
+    }
+
     /// @notice Destroy a holder's tokens for a project. Credits (internal balance) are burned first; if more tokens
     /// need burning, the remaining amount is burned from the holder's ERC-20 balance.
     /// @dev Only a project's current controller can burn its tokens. Called during cash outs and manual burns.

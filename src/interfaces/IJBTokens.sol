@@ -114,6 +114,12 @@ interface IJBTokens {
     /// @return The total supply.
     function totalSupplyOf(uint256 projectId) external view returns (uint256);
 
+    /// @notice Burns ERC-20 tokens from a holder's balance without touching internal credits.
+    /// @param holder The address to burn ERC-20 tokens from.
+    /// @param projectId The ID of the project to burn ERC-20 tokens for.
+    /// @param count The number of ERC-20 tokens to burn.
+    function burnERC20From(address holder, uint256 projectId, uint256 count) external;
+
     /// @notice Burns tokens and/or credits from a holder's balance.
     /// @param holder The address to burn tokens from.
     /// @param projectId The ID of the project to burn tokens for.
