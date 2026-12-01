@@ -15,9 +15,10 @@ import {IJBProjects} from "./interfaces/IJBProjects.sol";
 
 /// @notice Resolves protocol currency conversions from append-only project and default price feeds.
 /// @dev Each feed prices one unit of `unitCurrency` in `pricingCurrency`. Feeds cannot be changed or removed once
-/// added. Later feeds for the same exact pair act as backups when earlier feeds revert or return zero. Project-specific
-/// feeds are checked before project ID 0 defaults, and inverse prices are derived at read time when only the opposite
-/// direction is configured. If no configured feed returns a non-zero price, the read reverts instead of guessing.
+/// added. Later feeds for the same exact pair act as backups when earlier feeds return zero; a reverting feed reverts
+/// the lookup. Project-specific feeds are checked before project ID 0 defaults, and inverse prices are derived at read
+/// time when only the opposite direction is configured. If no configured feed returns a non-zero price, the read
+/// reverts instead of guessing.
 contract JBPrices is JBControlled, JBPermissioned, ERC2771Context, Ownable, IJBPrices {
     //*********************************************************************//
     // --------------------------- custom errors ------------------------- //
@@ -216,8 +217,9 @@ contract JBPrices is JBControlled, JBPermissioned, ERC2771Context, Ownable, IJBP
 
     /// @notice Returns the price of one `unitCurrency` unit denominated in `pricingCurrency`.
     /// @dev Lookup order is project direct feeds, project inverse feeds, default direct feeds, then default inverse
-    /// feeds. Each feed list is tried in registration order, skipping feeds that revert or return zero. Reverts with
-    /// `JBPrices_PriceFeedNotFound` if no configured feed in that lookup path returns a non-zero price.
+    /// feeds. Each feed list is tried in registration order, skipping feeds that return zero; a feed that reverts makes
+    /// the lookup revert. Reverts with `JBPrices_PriceFeedNotFound` if no configured feed in that lookup path returns a
+    /// non-zero price.
     /// @param projectId The ID of the project to check first. Project ID 0 feeds are used as defaults.
     /// @param pricingCurrency The currency that the returned price is denominated in.
     /// @param unitCurrency The currency whose unit is being priced.

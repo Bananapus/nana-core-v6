@@ -17,9 +17,9 @@ import {IJBPriceFeed} from "../interfaces/IJBPriceFeed.sol";
 /// the same two feeds in the opposite order would instead price USDC per ETH.
 /// @dev This contract deliberately performs no staleness, round-completeness, or L2 sequencer-uptime validation. Each
 /// leg is responsible for its own liveness guarantees — `JBChainlinkV3PriceFeed` enforces its staleness threshold and
-/// rejects negative or incomplete rounds, and `JBChainlinkV3SequencerPriceFeed` additionally enforces the sequencer
-/// grace period. Those checks revert underneath this call and propagate out of it uncaught, so a second layer of
-/// validation here would be redundant and would only add a way for the two layers to disagree.
+/// rejects negative or incomplete rounds by returning `0`, and `JBChainlinkV3SequencerPriceFeed` additionally enforces
+/// the sequencer grace period by returning `0`. When either leg returns `0`, this feed returns `0` so `JBPrices` can
+/// fall through to configured backup feeds deterministically; reverts from either leg propagate uncaught.
 contract JBRatioPriceFeed is IJBPriceFeed {
     //*********************************************************************//
     // --------------------------- custom errors ------------------------- //
@@ -28,10 +28,6 @@ contract JBRatioPriceFeed is IJBPriceFeed {
     /// @notice Thrown when the denominator feed is the zero address, since a composed price has no meaning without
     /// both legs.
     error JBRatioPriceFeed_ZeroDenominator();
-
-    /// @notice Thrown when the denominator leg reports a price of zero, which has no reciprocal. The quotient is
-    /// undefined rather than free, so this reverts instead of reporting a price that would value a payment at nothing.
-    error JBRatioPriceFeed_ZeroDenominatorPrice();
 
     /// @notice Thrown when the numerator feed is the zero address, since a composed price has no meaning without both
     /// legs.
@@ -92,9 +88,9 @@ contract JBRatioPriceFeed is IJBPriceFeed {
         // measured against.
         uint256 denominatorPrice = DENOMINATOR.currentUnitPrice(_HEADROOM_DECIMALS);
 
-        // A zero denominator has no reciprocal. Revert rather than divide, so a broken leg surfaces as an unavailable
-        // feed instead of a price of nothing.
-        if (denominatorPrice == 0) revert JBRatioPriceFeed_ZeroDenominatorPrice();
+        // Return 0 (unavailable) if either leg reports 0 so `JBPrices` can fall through to backup feeds without
+        // dividing by zero. Both legs are queried first so a reverting leg still fails closed.
+        if (numeratorPrice == 0 || denominatorPrice == 0) return 0;
 
         // `(numerator * 10^(decimals + 18)) / (denominator * 10^18)` is `(numerator / denominator) * 10^decimals`, so
         // the headroom cancels and the quotient lands on the requested precision.

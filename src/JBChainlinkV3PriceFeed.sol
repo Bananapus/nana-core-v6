@@ -6,25 +6,13 @@ import {AggregatorV3Interface} from "@chainlink/contracts/src/v0.8/shared/interf
 import {IJBPriceFeed} from "./interfaces/IJBPriceFeed.sol";
 import {JBFixedPointNumber} from "./libraries/JBFixedPointNumber.sol";
 
-/// @notice A price feed adapter that reads from a Chainlink V3 aggregator. Reverts if the price is stale (older than
-/// `THRESHOLD` seconds), negative, or from an incomplete round — protecting against serving outdated oracle data.
-/// Used by `JBPrices` to convert between currencies (e.g. ETH/USD).
+/// @notice A price feed adapter that reads from a Chainlink V3 aggregator. Returns `0` (unavailable) if the price is
+/// stale (older than `THRESHOLD` seconds), non-positive, or from an incomplete round — letting `JBPrices` fall through
+/// to configured backup feeds deterministically while still failing closed on reverts. Used by `JBPrices` to convert
+/// between currencies (e.g. ETH/USD).
 contract JBChainlinkV3PriceFeed is IJBPriceFeed {
     // A library that provides utility for fixed point numbers.
     using JBFixedPointNumber for uint256;
-
-    //*********************************************************************//
-    // --------------------------- custom errors ------------------------- //
-    //*********************************************************************//
-
-    /// @notice Thrown when the feed round is not finished or was not answered in the current round.
-    error JBChainlinkV3PriceFeed_IncompleteRound(uint80 roundId, uint80 answeredInRound, uint256 updatedAt);
-
-    /// @notice Thrown when the feed reports a non-positive price.
-    error JBChainlinkV3PriceFeed_NegativePrice(int256 price);
-
-    /// @notice Thrown when the feed's last update is older than the staleness threshold.
-    error JBChainlinkV3PriceFeed_StalePrice(uint256 timestamp, uint256 threshold, uint256 updatedAt);
 
     //*********************************************************************//
     // --------------- public immutable stored properties ---------------- //
@@ -51,37 +39,24 @@ contract JBChainlinkV3PriceFeed is IJBPriceFeed {
     // -------------------------- public views --------------------------- //
     //*********************************************************************//
 
-    /// @notice Gets the current price (per 1 unit) from the feed.
+    /// @notice Gets the current price (per 1 unit) from the feed, or `0` if the feed data is incomplete, stale, or
+    /// non-positive.
     /// @param decimals The number of decimals the return value should use.
-    /// @return The current unit price from the feed, as a fixed point number with the specified number of decimals.
+    /// @return The current unit price from the feed, as a fixed point number with the specified number of decimals, or
+    /// `0` if unavailable.
     function currentUnitPrice(uint256 decimals) public view virtual override returns (uint256) {
         // Get the latest round information from the feed.
         (uint80 roundId, int256 price,, uint256 updatedAt, uint80 answeredInRound) = FEED.latestRoundData();
 
-        // Make sure the round is finished (check before stale price to avoid false stale on incomplete rounds).
-        if (updatedAt == 0) {
-            revert JBChainlinkV3PriceFeed_IncompleteRound({
-                roundId: roundId, answeredInRound: answeredInRound, updatedAt: updatedAt
-            });
-        }
-
-        // Make sure the answer was provided in the current round.
-        if (answeredInRound < roundId) {
-            revert JBChainlinkV3PriceFeed_IncompleteRound({
-                roundId: roundId, answeredInRound: answeredInRound, updatedAt: updatedAt
-            });
-        }
-
-        // Make sure the price's update threshold is met.
+        // Return 0 (unavailable) if the round is incomplete, stale, or non-positive so `JBPrices` can fall through to
+        // backup feeds deterministically without relying on revert catching.
         // forge-lint: disable-next-line(block-timestamp)
-        if (block.timestamp > THRESHOLD + updatedAt) {
-            revert JBChainlinkV3PriceFeed_StalePrice({
-                timestamp: block.timestamp, threshold: THRESHOLD, updatedAt: updatedAt
-            });
+        if (
+            updatedAt == 0 || answeredInRound < roundId || price <= 0
+                || (block.timestamp > updatedAt && block.timestamp - updatedAt > THRESHOLD)
+        ) {
+            return 0;
         }
-
-        // Make sure the price is positive.
-        if (price <= 0) revert JBChainlinkV3PriceFeed_NegativePrice(price);
 
         // Get a reference to the number of decimals the feed uses.
         uint256 feedDecimals = FEED.decimals();
