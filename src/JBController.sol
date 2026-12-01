@@ -746,27 +746,28 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
     /// @param token The project's ERC-20 at the time the tokens were held, or the zero address for internal credits.
     /// @param split The held split, as emitted in `HoldSplit`.
     function processHeldReservedTokensOf(uint256 projectId, address token, JBSplit calldata split) external override {
-        (uint256 tokenCount,) =
-            JBHeldSplits.take({heldOf: heldReservedTokensOf, projectId: projectId, token: token, split: split});
+        _processHeldReservedTokensOf({projectId: projectId, token: token, split: split});
+    }
 
-        _sendReservedTokensToSplit({
-            projectId: projectId,
-            groupId: JBSplitGroupIds.RESERVED_TOKENS,
-            split: split,
-            splitTokenCount: tokenCount,
-            token: IJBToken(token),
-            messageSender: _msgSender(),
-            propagateRevert: true
-        });
-
-        JBHeldSplits.processed({
-            projectId: projectId,
-            token: token,
-            split: split,
-            amount: tokenCount,
-            netAmount: tokenCount,
-            caller: _msgSender()
-        });
+    /// @notice Retries delivering several held reserved token splits of one project in one call.
+    /// @dev Each split follows `processHeldReservedTokensOf` exactly; one recipient that still fails reverts the call.
+    /// @param projectId The ID of the project the tokens belong to.
+    /// @param token The project's ERC-20 the tokens are held in, or the zero address for internal credits.
+    /// @param splits The held splits, as emitted in `HoldSplit`.
+    function processHeldReservedTokensBatchOf(
+        uint256 projectId,
+        address token,
+        JBSplit[] calldata splits
+    )
+        external
+        override
+    {
+        for (uint256 i; i < splits.length;) {
+            _processHeldReservedTokensOf({projectId: projectId, token: token, split: splits[i]});
+            unchecked {
+                ++i;
+            }
+        }
     }
 
     /// @notice Mints and distributes all pending reserved tokens to the project's reserved token split recipients.
@@ -1089,6 +1090,34 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
         if (terminalConfigurations.length > 0) {
             DIRECTORY.setTerminalsOf({projectId: projectId, terminals: terminals});
         }
+    }
+
+    /// @notice Retries delivering one held reserved token split. See `processHeldReservedTokensOf`.
+    /// @param projectId The ID of the project the tokens belong to.
+    /// @param token The project's ERC-20 the tokens are held in, or the zero address for internal credits.
+    /// @param split The held split.
+    function _processHeldReservedTokensOf(uint256 projectId, address token, JBSplit calldata split) internal {
+        (uint256 tokenCount,) =
+            JBHeldSplits.take({heldOf: heldReservedTokensOf, projectId: projectId, token: token, split: split});
+
+        _sendReservedTokensToSplit({
+            projectId: projectId,
+            groupId: JBSplitGroupIds.RESERVED_TOKENS,
+            split: split,
+            splitTokenCount: tokenCount,
+            token: IJBToken(token),
+            messageSender: _msgSender(),
+            propagateRevert: true
+        });
+
+        JBHeldSplits.processed({
+            projectId: projectId,
+            token: token,
+            split: split,
+            amount: tokenCount,
+            netAmount: tokenCount,
+            caller: _msgSender()
+        });
     }
 
     /// @notice Queues one or more rulesets and stores information pertinent to the configuration.
