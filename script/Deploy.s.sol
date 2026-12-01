@@ -6,8 +6,7 @@ import {Script} from "forge-std/Script.sol";
 
 import {IPermit2} from "@uniswap/permit2/src/interfaces/IPermit2.sol";
 
-import {ERC2771Forwarder} from "@openzeppelin/contracts/metatx/ERC2771Forwarder.sol";
-
+import {JBERC2771Forwarder} from "../src/JBERC2771Forwarder.sol";
 import {JBDirectory} from "../src/JBDirectory.sol";
 import {JBERC20} from "../src/JBERC20.sol";
 import {JBFeelessAddresses} from "../src/JBFeelessAddresses.sol";
@@ -61,8 +60,9 @@ contract Deploy is Script, Sphinx {
     }
 
     function deploy() public sphinx {
-        trustedForwarder =
-            address(new ERC2771Forwarder{salt: keccak256(abi.encode(_CORE_DEPLOYMENT_NONCE))}(_TRUSTED_FORWARDER_NAME));
+        trustedForwarder = address(
+            new JBERC2771Forwarder{salt: keccak256(abi.encode(_CORE_DEPLOYMENT_NONCE))}(_TRUSTED_FORWARDER_NAME)
+        );
 
         JBPermissions permissions =
             new JBPermissions{salt: keccak256(abi.encode(_CORE_DEPLOYMENT_NONCE))}(trustedForwarder);
