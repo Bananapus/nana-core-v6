@@ -6,8 +6,8 @@ import {IERC165} from "@openzeppelin/contracts/utils/introspection/IERC165.sol";
 /// @notice Optional hook that can grant feeless status to addresses based on arbitrary off-chain or on-chain logic.
 /// @dev Plugged into `JBFeelessAddresses` by the contract owner. The hook is OR'd with the static feeless mappings,
 /// so it can only widen the feeless set, never shrink it.
-/// @dev `JBFeelessAddresses` invokes this hook inside a try/catch — a reverting hook is treated as returning `false`,
-/// so a broken hook cannot brick the fee path in terminals.
+/// @dev `JBFeelessAddresses` calls this hook directly without a try/catch — a reverting hook reverts the lookup so
+/// callers cannot toggle feeless status by starving the call.
 interface IJBFeelessHook is IERC165 {
     /// @notice Returns whether the address should be treated as feeless for the project.
     /// @dev `caller` is the outer caller that triggered the fee-bearing terminal operation (as resolved by the

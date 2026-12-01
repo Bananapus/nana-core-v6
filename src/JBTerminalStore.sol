@@ -231,16 +231,11 @@ contract JBTerminalStore is IJBTerminalStore {
             if (context.token == JBConstants.NATIVE_TOKEN && context.decimals != 18) {
                 knownInvalidDecimals = true;
                 expectedDecimals = 18;
-            } else if (context.token != JBConstants.NATIVE_TOKEN && context.token.code.length > 0) {
-                try IERC20Metadata(context.token).decimals() returns (uint8 decimals) {
-                    expectedDecimals = decimals;
-                } catch {
-                    // The token didn't support `decimals`.
-                    // @dev Non-standard ERC20s that revert on `decimals()` will bypass decimal validation.
-                    // The caller is responsible for providing the correct decimals for such tokens.
-                    knownInvalidDecimals = false;
-                    expectedDecimals = context.decimals;
-                }
+            } else if (context.token != JBConstants.NATIVE_TOKEN) {
+                // Non-native tokens must be deployed contracts whose `decimals()` succeeds. Whether the call reverts
+                // can depend on the gas the caller chose, so a catch or empty-code bypass here would let the caller
+                // declare arbitrary decimals for a token.
+                expectedDecimals = IERC20Metadata(context.token).decimals();
 
                 if (expectedDecimals > 36) {
                     revert JBTerminalStore_AccountingContextDecimalsOutOfRange({
