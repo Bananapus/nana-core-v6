@@ -915,8 +915,9 @@ contract JBRulesets is JBControlled, IJBRulesets {
 
         // Return the approval hook's approval status. A reverting hook reverts the read: whether the call reverts can
         // depend on the gas the caller chose, and mapping a revert to a status would let two callers in the same
-        // block settle under different rulesets by picking gas. The project owner chose the hook; a broken one is
-        // theirs to replace by queuing a ruleset without it.
+        // block settle under different rulesets by picking gas. Because `queueFor` itself queries `approvalStatusOf`
+        // and `DURATION`, a permanently reverting approval hook permanently bricks the project; project owners must
+        // only configure vetted, non-reverting approval hooks.
         return approvalHook.approvalStatusOf({projectId: projectId, ruleset: ruleset});
     }
 
