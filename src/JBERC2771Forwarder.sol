@@ -12,8 +12,16 @@ import {SignatureChecker} from "@openzeppelin/contracts/utils/cryptography/Signa
 /// Delegating to `SignatureChecker.isValidSignatureNowCalldata` uses `ecrecover` only when `request.from.code.length
 /// == 0` and routes every account with code strictly through `IERC1271.isValidSignature`.
 contract JBERC2771Forwarder is ERC2771Forwarder {
+    //*********************************************************************//
+    // -------------------------- constructor ---------------------------- //
+    //*********************************************************************//
+
     /// @param name The EIP-712 domain name for forward requests.
     constructor(string memory name) ERC2771Forwarder(name) {}
+
+    //*********************************************************************//
+    // -------------------------- internal views ------------------------- //
+    //*********************************************************************//
 
     /// @notice Validates `request.signature` for `request.from` using ECDSA for plain EOAs and ERC-1271 for accounts
     /// with code (smart accounts, EIP-7702 delegated EOAs, and post-quantum accounts).
@@ -41,7 +49,9 @@ contract JBERC2771Forwarder is ERC2771Forwarder {
             )
         );
 
-        if (SignatureChecker.isValidSignatureNowCalldata(request.from, digest, request.signature)) {
+        if (SignatureChecker.isValidSignatureNowCalldata({
+                signer: request.from, hash: digest, signature: request.signature
+            })) {
             return (true, request.from);
         }
 
