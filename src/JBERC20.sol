@@ -46,7 +46,7 @@ contract JBERC20 is ERC20Votes, ERC20Permit, JBPermissioned, IERC1271, IJBActive
     error JBERC20_Unauthorized(address caller, address tokens);
 
     //*********************************************************************//
-    // --------------------------- constants ----------------------------- //
+    // ------------------------- private constants ----------------------- //
     //*********************************************************************//
 
     /// @notice EIP-712 typehash matching OpenZeppelin `Votes.DELEGATION_TYPEHASH`.
@@ -243,6 +243,12 @@ contract JBERC20 is ERC20Votes, ERC20Permit, JBPermissioned, IERC1271, IJBActive
     /// @notice Delegates votes from a plain-EOA signer to `delegatee` via EIP-712 ECDSA signature.
     /// @dev Rejects signers with deployed code (`signer.code.length != 0`) so EIP-7702 post-quantum migrated EOAs
     /// cannot have their voting delegation forged through `ecrecover`. Smart accounts call `delegate()` directly.
+    /// @param delegatee The address to delegate voting power to.
+    /// @param nonce The signer's current delegation nonce.
+    /// @param expiry The timestamp after which the signature is invalid.
+    /// @param v The recovery ID of the ECDSA signature.
+    /// @param r The `r` component of the ECDSA signature.
+    /// @param s The `s` component of the ECDSA signature.
     function delegateBySig(
         address delegatee,
         uint256 nonce,
@@ -257,18 +263,28 @@ contract JBERC20 is ERC20Votes, ERC20Permit, JBPermissioned, IERC1271, IJBActive
     {
         if (block.timestamp > expiry) revert VotesExpiredSignature(expiry);
 
-        address signer = ECDSA.recover(
-            _hashTypedDataV4(keccak256(abi.encode(_DELEGATION_TYPEHASH, delegatee, nonce, expiry))), v, r, s
-        );
-        if (signer.code.length != 0) revert JBERC20_CodeAccountCannotUseECDSADelegation(signer);
+        address signer = ECDSA.recover({
+            hash: _hashTypedDataV4(keccak256(abi.encode(_DELEGATION_TYPEHASH, delegatee, nonce, expiry))),
+            v: v,
+            r: r,
+            s: s
+        });
+        if (signer.code.length != 0) revert JBERC20_CodeAccountCannotUseECDSADelegation({account: signer});
 
-        _useCheckedNonce(signer, nonce);
-        _delegate(signer, delegatee);
+        _useCheckedNonce({owner: signer, nonce: nonce});
+        _delegate({account: signer, delegatee: delegatee});
     }
 
     /// @notice Approves `spender` via an ERC-2612 ECDSA signature from a plain EOA.
     /// @dev Rejects owners with deployed code (`owner.code.length != 0`) so EIP-7702 post-quantum migrated EOAs cannot
     /// have tokens drained through `ecrecover`. Smart accounts use `Permit2` (ERC-1271) or direct `approve()`.
+    /// @param owner The token owner granting approval.
+    /// @param spender The address being approved to spend tokens.
+    /// @param value The allowance amount to grant.
+    /// @param deadline The timestamp after which the permit signature is invalid.
+    /// @param v The recovery ID of the ECDSA signature.
+    /// @param r The `r` component of the ECDSA signature.
+    /// @param s The `s` component of the ECDSA signature.
     function permit(
         address owner,
         address spender,
@@ -282,8 +298,8 @@ contract JBERC20 is ERC20Votes, ERC20Permit, JBPermissioned, IERC1271, IJBActive
         virtual
         override
     {
-        if (owner.code.length != 0) revert JBERC20_CodeAccountCannotUseECDSAPermit(owner);
-        super.permit(owner, spender, value, deadline, v, r, s);
+        if (owner.code.length != 0) revert JBERC20_CodeAccountCannotUseECDSAPermit({account: owner});
+        super.permit({owner: owner, spender: spender, value: value, deadline: deadline, v: v, r: r, s: s});
     }
 
     /// @notice Initialize a new project token with the given name, symbol, and owner.
