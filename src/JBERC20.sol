@@ -7,6 +7,7 @@ import {ERC20Permit, Nonces} from "@openzeppelin/contracts/token/ERC20/extension
 import {ERC20Votes} from "@openzeppelin/contracts/token/ERC20/extensions/ERC20Votes.sol";
 import {Nonces} from "@openzeppelin/contracts/utils/Nonces.sol";
 import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
+import {SignatureChecker} from "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
 import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 import {Checkpoints} from "@openzeppelin/contracts/utils/structs/Checkpoints.sol";
 
@@ -33,8 +34,24 @@ contract JBERC20 is ERC20Votes, ERC20Permit, JBPermissioned, IERC1271, IJBActive
     /// @notice Thrown when initializing a token that already has a name set, or when the provided name is empty.
     error JBERC20_AlreadyInitialized(uint256 currentNameLength, uint256 newNameLength);
 
+    /// @notice Thrown when an account with deployed code (smart account or EIP-7702 delegated EOA) attempts to use
+    /// ECDSA-only `delegateBySig`.
+    error JBERC20_CodeAccountCannotUseECDSADelegation(address account);
+
+    /// @notice Thrown when an account with deployed code (smart account or EIP-7702 delegated EOA) attempts to use
+    /// ECDSA-only `permit`.
+    error JBERC20_CodeAccountCannotUseECDSAPermit(address account);
+
     /// @notice Thrown when the caller is not the JBTokens contract that owns this token.
     error JBERC20_Unauthorized(address caller, address tokens);
+
+    //*********************************************************************//
+    // --------------------------- constants ----------------------------- //
+    //*********************************************************************//
+
+    /// @notice EIP-712 typehash matching OpenZeppelin `Votes.DELEGATION_TYPEHASH`.
+    bytes32 private constant _DELEGATION_TYPEHASH =
+        keccak256("Delegation(address delegatee,uint256 nonce,uint256 expiry)");
 
     //*********************************************************************//
     // --------------- public immutable stored properties ---------------- //
@@ -134,23 +151,30 @@ contract JBERC20 is ERC20Votes, ERC20Permit, JBPermissioned, IERC1271, IJBActive
     }
 
     /// @notice Validates a signature on behalf of this token contract (ERC-1271).
-    /// @dev Allows the project owner or an operator with `SIGN_FOR_ERC20` permission to sign messages on behalf of
-    /// this token. Useful for Etherscan contract verification and other off-chain signature flows.
+    /// @dev Allows the project owner (via ECDSA for plain EOAs or ERC-1271 for smart accounts and EIP-7702 delegated
+    /// EOAs) or a plain-EOA operator with `SIGN_FOR_ERC20` permission to sign messages on behalf of this token.
+    /// Useful for Etherscan contract verification and other off-chain signature flows.
     /// @param hash The hash of the data to sign.
     /// @param signature The signature to validate.
     /// @return magicValue `0x1626ba7e` if the signature is valid, `0xffffffff` otherwise.
     function isValidSignature(bytes32 hash, bytes memory signature) external view override returns (bytes4 magicValue) {
-        // Recover the signer from the signature. Return invalid if recovery fails.
-        (address signer, ECDSA.RecoverError error,) = ECDSA.tryRecover({hash: hash, signature: signature});
-        if (error != ECDSA.RecoverError.NoError) return 0xffffffff;
-
         // Get the project ID this token belongs to.
         uint256 projectId = tokens.projectIdOf(IJBToken(address(this)));
 
         // Get the project owner (the NFT holder).
         address projectOwner = PROJECTS.ownerOf(projectId);
 
-        // Valid if the signer is the project owner or has the SIGN_FOR_ERC20 permission.
+        // First validate directly against the project owner using SignatureChecker (supports EOAs, Safes, AA wallets,
+        // and EIP-7702 post-quantum smart accounts without falling back to `ecrecover` when `projectOwner` has code).
+        if (SignatureChecker.isValidSignatureNow({signer: projectOwner, hash: hash, signature: signature})) {
+            return IERC1271.isValidSignature.selector;
+        }
+
+        // Otherwise recover a plain-EOA operator holding `SIGN_FOR_ERC20` permission. Accounts with code (including
+        // EIP-7702 PQ-migrated EOAs) are rejected on the raw `ecrecover` path.
+        (address signer, ECDSA.RecoverError error,) = ECDSA.tryRecover({hash: hash, signature: signature});
+        if (error != ECDSA.RecoverError.NoError || signer.code.length != 0) return 0xffffffff;
+
         if (_hasPermissionFrom({
                 operator: signer,
                 account: projectOwner,
@@ -215,6 +239,52 @@ contract JBERC20 is ERC20Votes, ERC20Permit, JBPermissioned, IERC1271, IJBActive
     //*********************************************************************//
     // ----------------------- public transactions ----------------------- //
     //*********************************************************************//
+
+    /// @notice Delegates votes from a plain-EOA signer to `delegatee` via EIP-712 ECDSA signature.
+    /// @dev Rejects signers with deployed code (`signer.code.length != 0`) so EIP-7702 post-quantum migrated EOAs
+    /// cannot have their voting delegation forged through `ecrecover`. Smart accounts call `delegate()` directly.
+    function delegateBySig(
+        address delegatee,
+        uint256 nonce,
+        uint256 expiry,
+        uint8 v,
+        bytes32 r,
+        bytes32 s
+    )
+        public
+        virtual
+        override
+    {
+        if (block.timestamp > expiry) revert VotesExpiredSignature(expiry);
+
+        address signer = ECDSA.recover(
+            _hashTypedDataV4(keccak256(abi.encode(_DELEGATION_TYPEHASH, delegatee, nonce, expiry))), v, r, s
+        );
+        if (signer.code.length != 0) revert JBERC20_CodeAccountCannotUseECDSADelegation(signer);
+
+        _useCheckedNonce(signer, nonce);
+        _delegate(signer, delegatee);
+    }
+
+    /// @notice Approves `spender` via an ERC-2612 ECDSA signature from a plain EOA.
+    /// @dev Rejects owners with deployed code (`owner.code.length != 0`) so EIP-7702 post-quantum migrated EOAs cannot
+    /// have tokens drained through `ecrecover`. Smart accounts use `Permit2` (ERC-1271) or direct `approve()`.
+    function permit(
+        address owner,
+        address spender,
+        uint256 value,
+        uint256 deadline,
+        uint8 v,
+        bytes32 r,
+        bytes32 s
+    )
+        public
+        virtual
+        override
+    {
+        if (owner.code.length != 0) revert JBERC20_CodeAccountCannotUseECDSAPermit(owner);
+        super.permit(owner, spender, value, deadline, v, r, s);
+    }
 
     /// @notice Initialize a new project token with the given name, symbol, and owner.
     /// @param name_ The token's name.
