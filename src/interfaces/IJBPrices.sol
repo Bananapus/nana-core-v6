@@ -4,7 +4,7 @@ pragma solidity ^0.8.0;
 import {IJBPriceFeed} from "./IJBPriceFeed.sol";
 import {IJBProjects} from "./IJBProjects.sol";
 
-/// @notice Resolves protocol currency conversions from append-only project and default price feeds.
+/// @notice Resolves protocol currency conversions from ordered project and default price feeds.
 interface IJBPrices {
     /// @notice Emitted when a price feed is added for an exact currency pair.
     /// @param projectId The ID of the project the price feed was added for. Project ID 0 stores protocol defaults.
@@ -13,6 +13,20 @@ interface IJBPrices {
     /// @param feed The price feed that was added.
     /// @param caller The address that added the price feed.
     event AddPriceFeed(
+        uint256 indexed projectId,
+        uint256 indexed pricingCurrency,
+        uint256 indexed unitCurrency,
+        IJBPriceFeed feed,
+        address caller
+    );
+
+    /// @notice A price feed was removed from a project's currency pair.
+    /// @param projectId The ID of the project, or 0 for a protocol default.
+    /// @param pricingCurrency The currency that the feed's returned price is denominated in.
+    /// @param unitCurrency The currency whose unit is priced by the feed.
+    /// @param feed The price feed that was removed.
+    /// @param caller The address that removed it.
+    event RemovePriceFeed(
         uint256 indexed projectId,
         uint256 indexed pricingCurrency,
         uint256 indexed unitCurrency,
@@ -79,7 +93,8 @@ interface IJBPrices {
 
     /// @notice Returns the price of one `unitCurrency` unit denominated in `pricingCurrency`.
     /// @dev Lookup order is project direct feeds, project inverse feeds, default direct feeds, then default inverse
-    /// feeds. Each feed list is tried in registration order, skipping feeds that revert or return zero.
+    /// feeds. Each feed list is tried in registration order, skipping feeds that return zero; a reverting feed reverts
+    /// the lookup.
     /// @param projectId The ID of the project to check first. Project ID 0 feeds are used as defaults.
     /// @param pricingCurrency The currency that the returned price is denominated in.
     /// @param unitCurrency The currency whose unit is being priced.
@@ -95,7 +110,7 @@ interface IJBPrices {
         view
         returns (uint256 price);
 
-    /// @notice Adds an append-only price feed for a project's exact currency pair.
+    /// @notice Adds a price feed for a project's exact currency pair.
     /// @dev Project ID 0 stores protocol defaults and can only be configured by this contract's owner. Non-zero
     /// project IDs can only be configured by that project's controller.
     /// @param projectId The ID of the project to add the feed for, or 0 to add a protocol default.
@@ -103,6 +118,20 @@ interface IJBPrices {
     /// @param unitCurrency The currency whose unit is priced by the feed.
     /// @param feed The price feed to add.
     function addPriceFeedFor(
+        uint256 projectId,
+        uint256 pricingCurrency,
+        uint256 unitCurrency,
+        IJBPriceFeed feed
+    )
+        external;
+
+    /// @notice Removes a price feed from a project's exact currency pair, keeping the order of the remaining feeds.
+    /// @dev Gated like `addPriceFeedFor`: project ID 0 by the contract owner, any other project by its controller.
+    /// @param projectId The ID of the project to remove the feed from, or 0 to remove a protocol default.
+    /// @param pricingCurrency The currency that the feed's returned price is denominated in.
+    /// @param unitCurrency The currency whose unit is priced by the feed.
+    /// @param feed The price feed to remove.
+    function removePriceFeedFor(
         uint256 projectId,
         uint256 pricingCurrency,
         uint256 unitCurrency,
