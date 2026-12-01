@@ -15,7 +15,10 @@ library JBHeldSplits {
     /// @param split The split the share is held for, with a resolved beneficiary. Hash it to read the held amount.
     /// @param amount The amount held.
     /// @param reason The revert reason.
-    event HoldSplit(uint256 indexed projectId, address indexed token, JBSplit split, uint256 amount, bytes reason);
+    /// @param caller The address that triggered the distribution.
+    event HoldSplit(
+        uint256 indexed projectId, address indexed token, JBSplit split, uint256 amount, bytes reason, address caller
+    );
 
     /// @notice A held share was retried and delivered.
     /// @param projectId The ID of the project the share is from.
@@ -61,6 +64,7 @@ library JBHeldSplits {
     /// direct payout), so a later retry cannot redirect the share to whoever retries.
     /// @param amount The amount to hold.
     /// @param reason The revert reason.
+    /// @param caller The address that triggered the distribution.
     function hold(
         mapping(
             uint256 projectId => mapping(address token => mapping(bytes32 splitHash => uint256 amount))
@@ -69,13 +73,16 @@ library JBHeldSplits {
         address token,
         JBSplit memory split,
         uint256 amount,
-        bytes memory reason
+        bytes memory reason,
+        address caller
     )
         external
     {
         heldOf[projectId][token][keccak256(abi.encode(split))] += amount;
 
-        emit HoldSplit({projectId: projectId, token: token, split: split, amount: amount, reason: reason});
+        emit HoldSplit({
+            projectId: projectId, token: token, split: split, amount: amount, reason: reason, caller: caller
+        });
     }
 
     /// @notice Takes a held share out of the ledger so the caller can retry delivering it.

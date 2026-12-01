@@ -48,32 +48,45 @@ interface IJBPayoutSplitGroupExecutor {
 library JBPayoutSplitGroupLib {
     /// @notice Holds a payout for a split whose recipient could not take it, so anyone can retry it later.
     /// @param heldPayoutOf The terminal's held payout ledger.
+    /// @param totalHeldPayoutOf The terminal's aggregate held payout ledger per project and token.
     /// @param projectId The ID of the project the payout is from.
     /// @param token The token of the payout.
     /// @param split The split the payout was for, with its beneficiary already resolved (never the zero address for
     /// a direct payout), so a later retry cannot redirect the payout to whoever retries.
     /// @param amount The gross amount to hold.
     /// @param reason The reason the payout reverted.
+    /// @param caller The address that triggered the payout.
     function holdPayout(
         mapping(
             uint256 projectId => mapping(address token => mapping(bytes32 splitHash => uint256 amount))
         ) storage heldPayoutOf,
+        mapping(uint256 projectId => mapping(address token => uint256 amount)) storage totalHeldPayoutOf,
         uint256 projectId,
         address token,
         JBSplit memory split,
         uint256 amount,
-        bytes memory reason
+        bytes memory reason,
+        address caller
     )
         public
     {
+        totalHeldPayoutOf[projectId][token] += amount;
+
         JBHeldSplits.hold({
-            heldOf: heldPayoutOf, projectId: projectId, token: token, split: split, amount: amount, reason: reason
+            heldOf: heldPayoutOf,
+            projectId: projectId,
+            token: token,
+            split: split,
+            amount: amount,
+            reason: reason,
+            caller: caller
         });
     }
 
     /// @notice Retries a held payout: takes it out of the ledger and runs `executePayout` with no catch, so a
     /// recipient that still fails reverts the call and the amount stays held.
     /// @param heldPayoutOf The terminal's held payout ledger.
+    /// @param totalHeldPayoutOf The terminal's aggregate held payout ledger per project and token.
     /// @param projectId The ID of the project the payout is from.
     /// @param token The token of the payout.
     /// @param split The held split.
@@ -83,6 +96,7 @@ library JBPayoutSplitGroupLib {
         mapping(
             uint256 projectId => mapping(address token => mapping(bytes32 splitHash => uint256 amount))
         ) storage heldPayoutOf,
+        mapping(uint256 projectId => mapping(address token => uint256 amount)) storage totalHeldPayoutOf,
         uint256 projectId,
         address token,
         JBSplit memory split,
@@ -92,6 +106,7 @@ library JBPayoutSplitGroupLib {
         returns (uint256 feeEligible)
     {
         (uint256 amount,) = JBHeldSplits.take({heldOf: heldPayoutOf, projectId: projectId, token: token, split: split});
+        totalHeldPayoutOf[projectId][token] -= amount;
 
         (uint256 netAmount, uint256 feeBasis) = IJBPayoutSplitGroupExecutor(address(this))
             .executePayout({
@@ -216,25 +231,30 @@ library JBPayoutSplitGroupLib {
 
     /// @notice Holds a project owner's leftover payout that the owner could not receive.
     /// @param heldPayoutOf The terminal's held payout ledger.
+    /// @param totalHeldPayoutOf The terminal's aggregate held payout ledger per project and token.
     /// @param projectId The ID of the project the payout is from.
     /// @param token The token of the payout.
     /// @param owner The project owner the payout is for.
     /// @param amount The gross amount to hold.
     /// @param reason The reason the transfer reverted.
+    /// @param caller The address that triggered the payout.
     function holdOwnerPayout(
         mapping(
             uint256 projectId => mapping(address token => mapping(bytes32 splitHash => uint256 amount))
         ) storage heldPayoutOf,
+        mapping(uint256 projectId => mapping(address token => uint256 amount)) storage totalHeldPayoutOf,
         uint256 projectId,
         address token,
         address owner,
         uint256 amount,
-        bytes memory reason
+        bytes memory reason,
+        address caller
     )
         external
     {
         holdPayout({
             heldPayoutOf: heldPayoutOf,
+            totalHeldPayoutOf: totalHeldPayoutOf,
             projectId: projectId,
             token: token,
             split: JBSplit({
@@ -246,32 +266,40 @@ library JBPayoutSplitGroupLib {
                 hook: IJBSplitHook(address(0))
             }),
             amount: amount,
-            reason: reason
+            reason: reason,
+            caller: caller
         });
     }
 
-    /// @notice Sends one split its payout, holding the amount for it if the payout reverts.
-    /// @dev Kept out of the loop so the try/catch has its own stack frame. The split's beneficiary is already
-    /// resolved, so it doubles as the message sender fallback `executePayout` would otherwise apply.
+    /// @notice Sends one split its payout, holding the amount for it if the payout reverts, and emits
+    /// `SendPayoutToSplit`.
+    /// @dev Kept out of the loop so the try/catch and event emit share their own stack frame. The split's beneficiary
+    /// is already resolved, so it doubles as the message sender fallback `executePayout` would otherwise apply.
     /// @param heldPayoutOf The terminal's held payout ledger, written when the payout fails.
+    /// @param totalHeldPayoutOf The terminal's aggregate held payout ledger per project and token.
     /// @param projectId The ID of the project to send the payout of.
     /// @param token The address of the token to pay out.
+    /// @param rulesetId The ID of the ruleset the split belongs to.
     /// @param split The split to pay.
     /// @param payoutAmount The gross amount to pay.
-    /// @return netPayoutAmount The amount the split received after fees, 0 if the payout is held.
+    /// @param caller The address that triggered the payout.
     /// @return feeEligible The fee basis of this payout, floored to the fee denominator.
     function _sendPayoutToSplit(
         mapping(
             uint256 projectId => mapping(address token => mapping(bytes32 splitHash => uint256 amount))
         ) storage heldPayoutOf,
+        mapping(uint256 projectId => mapping(address token => uint256 amount)) storage totalHeldPayoutOf,
         uint256 projectId,
         address token,
+        uint256 rulesetId,
         JBSplit memory split,
-        uint256 payoutAmount
+        uint256 payoutAmount,
+        address caller
     )
         private
-        returns (uint256 netPayoutAmount, uint256 feeEligible)
+        returns (uint256 feeEligible)
     {
+        uint256 netPayoutAmount;
         try IJBPayoutSplitGroupExecutor(address(this))
             .executePayout({
             split: split,
@@ -291,18 +319,31 @@ library JBPayoutSplitGroupLib {
             bytes memory failureReason = JBHeldSplits.boundedRevertData();
             holdPayout({
                 heldPayoutOf: heldPayoutOf,
+                totalHeldPayoutOf: totalHeldPayoutOf,
                 projectId: projectId,
                 token: token,
                 split: split,
                 amount: payoutAmount,
-                reason: failureReason
+                reason: failureReason,
+                caller: caller
             });
         }
+
+        emit SendPayoutToSplit({
+            projectId: projectId,
+            rulesetId: rulesetId,
+            group: uint256(uint160(token)),
+            split: split,
+            amount: payoutAmount,
+            netAmount: netPayoutAmount,
+            caller: caller
+        });
     }
 
     /// @notice Sends payouts to the payout splits group specified in a project's ruleset.
     /// @param splits The splits contract to read splits from.
     /// @param heldPayoutOf The terminal's held payout ledger, written when a payout fails.
+    /// @param totalHeldPayoutOf The terminal's aggregate held payout ledger per project and token.
     /// @param projectId The ID of the project to send the payouts of.
     /// @param token The address of the token to pay out.
     /// @param rulesetId The ID of the ruleset of the split group to pay.
@@ -315,6 +356,7 @@ library JBPayoutSplitGroupLib {
         mapping(
             uint256 projectId => mapping(address token => mapping(bytes32 splitHash => uint256 amount))
         ) storage heldPayoutOf,
+        mapping(uint256 projectId => mapping(address token => uint256 amount)) storage totalHeldPayoutOf,
         uint256 projectId,
         address token,
         uint256 rulesetId,
@@ -352,22 +394,20 @@ library JBPayoutSplitGroupLib {
             // The amount to send to the split.
             uint256 payoutAmount = mulDiv({x: leftoverAmount, y: split.percent, denominator: leftoverPercentage});
 
-            // Send the payout. Returns (netPayoutAmount sent, fee basis). For non-hook splits and fully-consumed
-            // hook splits, the fee basis equals `payoutAmount` (non-feeless) or 0 (feeless). For a partial split-hook
-            // pull, it scales with consumed. Failed payouts consume the payout limit by design — the try/catch keeps
-            // a single bad split from DoS-ing the rest and holds the amount for that split.
-            uint256 netPayoutAmount;
-            {
-                uint256 feeEligible;
-                (netPayoutAmount, feeEligible) = _sendPayoutToSplit({
-                    heldPayoutOf: heldPayoutOf,
-                    projectId: projectId,
-                    token: token,
-                    split: split,
-                    payoutAmount: payoutAmount
-                });
-                amountEligibleForFees += feeEligible;
-            }
+            // Send the payout. Returns the fee basis: equals `payoutAmount` (non-feeless) or 0 (feeless) for non-hook
+            // splits and fully-consumed hook splits, and scales with consumed for a partial split-hook pull. Failed
+            // payouts consume the payout limit by design — the try/catch keeps a single bad split from DoS-ing the
+            // rest and holds the amount for that split.
+            amountEligibleForFees += _sendPayoutToSplit({
+                heldPayoutOf: heldPayoutOf,
+                totalHeldPayoutOf: totalHeldPayoutOf,
+                projectId: projectId,
+                token: token,
+                rulesetId: rulesetId,
+                split: split,
+                payoutAmount: payoutAmount,
+                caller: caller
+            });
 
             if (payoutAmount != 0) {
                 // Subtract from the amount to be sent to the beneficiary.
@@ -379,18 +419,6 @@ library JBPayoutSplitGroupLib {
             unchecked {
                 // Decrement the leftover percentage.
                 leftoverPercentage -= split.percent;
-            }
-
-            emit SendPayoutToSplit({
-                projectId: projectId,
-                rulesetId: rulesetId,
-                group: uint256(uint160(token)),
-                split: split,
-                amount: payoutAmount,
-                netAmount: netPayoutAmount,
-                caller: caller
-            });
-            unchecked {
                 ++i;
             }
         }

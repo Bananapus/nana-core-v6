@@ -15,6 +15,7 @@ import {JBPermissioned} from "./abstract/JBPermissioned.sol";
 import {IJBCashOutTerminal} from "./interfaces/IJBCashOutTerminal.sol";
 import {IJBController} from "./interfaces/IJBController.sol";
 import {IJBDirectory} from "./interfaces/IJBDirectory.sol";
+import {IJBFailedFeeTerminal} from "./interfaces/IJBFailedFeeTerminal.sol";
 import {IJBFeelessAddresses} from "./interfaces/IJBFeelessAddresses.sol";
 import {IJBFeeTerminal} from "./interfaces/IJBFeeTerminal.sol";
 import {IJBMultiTerminal} from "./interfaces/IJBMultiTerminal.sol";
@@ -194,6 +195,13 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
     /// @custom:param projectId The ID of the project holding fees.
     /// @custom:param token The token the fees are held in.
     mapping(uint256 projectId => mapping(address token => uint256)) internal _nextHeldFeeIndexOf;
+
+    /// @notice The total gross amount of held payouts currently pending retry for each project and token.
+    /// @dev Included in `_capFeeFreeSurplus` and `migrateBalanceOf` so fee-free attribution survives while a held
+    /// payout can still be partially refunded back into the project's balance on retry.
+    /// @custom:param projectId The ID of the project.
+    /// @custom:param token The token the held payouts are denominated in.
+    mapping(uint256 projectId => mapping(address token => uint256 amount)) internal _totalHeldPayoutOf;
 
     //*********************************************************************//
     // -------------- internal transient stored properties -------------- //
@@ -614,8 +622,12 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
             revert JBMultiTerminal_TerminalTokensIncompatible({projectId: projectId, token: token, terminal: to});
         }
 
-        // Clear fee-free surplus tracking — the fee-free liability is settled by the migration fee below.
-        delete feeFreeSurplusOf[projectId][token];
+        // Cap fee-free surplus at any still-held payouts (which could be partially refunded back to this terminal on
+        // retry); the migrated balance's fee-free liability is settled by the migration fee below.
+        uint256 heldPayout = _totalHeldPayoutOf[projectId][token];
+        if (feeFreeSurplusOf[projectId][token] > heldPayout) {
+            feeFreeSurplusOf[projectId][token] = heldPayout;
+        }
 
         // Terminal migration intentionally does not transfer held fees. Held fees belong to the
         // fee beneficiary (project #1), not the migrating project. They unlock after 28 days regardless of terminal.
@@ -740,8 +752,7 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
 
         delete failedFeeOf[projectId][token][beneficiary];
 
-        IJBTerminal feeTerminal =
-            _primaryTerminalOf({projectId: JBConstants.FEE_BENEFICIARY_PROJECT_ID, token: token});
+        IJBTerminal feeTerminal = _primaryTerminalOf({projectId: JBConstants.FEE_BENEFICIARY_PROJECT_ID, token: token});
 
         this.executeProcessFee({
             projectId: projectId, token: token, amount: fee, beneficiary: beneficiary, feeTerminal: feeTerminal
@@ -830,8 +841,16 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
     /// @param split The held split, as emitted in `HoldSplit`.
     function processHeldPayoutOf(uint256 projectId, address token, JBSplit calldata split) external override {
         uint256 feeEligibleAmount = JBPayoutSplitGroupLib.processHeldPayout({
-            heldPayoutOf: heldPayoutOf, projectId: projectId, token: token, split: split, caller: _msgSender()
+            heldPayoutOf: heldPayoutOf,
+            totalHeldPayoutOf: _totalHeldPayoutOf,
+            projectId: projectId,
+            token: token,
+            split: split,
+            caller: _msgSender()
         });
+
+        // Reconcile fee-free surplus after the held payout settles (and any partial-pull refund returns to balance).
+        _capFeeFreeSurplus({projectId: projectId, token: token});
 
         if (feeEligibleAmount != 0) {
             _takeFeeFrom({
@@ -1109,7 +1128,8 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
         return interfaceId == type(IJBMultiTerminal).interfaceId || interfaceId == type(IJBPermissioned).interfaceId
             || interfaceId == type(IJBTerminal).interfaceId || interfaceId == type(IJBCashOutTerminal).interfaceId
             || interfaceId == type(IJBPayoutTerminal).interfaceId || interfaceId == type(IJBPermitTerminal).interfaceId
-            || interfaceId == type(IJBFeeTerminal).interfaceId || interfaceId == type(IERC165).interfaceId;
+            || interfaceId == type(IJBFeeTerminal).interfaceId || interfaceId == type(IJBFailedFeeTerminal).interfaceId
+            || interfaceId == type(IERC165).interfaceId;
     }
 
     //*********************************************************************//
@@ -1253,10 +1273,11 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
         // Nothing to cap if there's no fee-free surplus tracked.
         if (feeFreeSurplus == 0) return;
 
-        // Get the project's remaining balance (already decremented by the store's record call).
-        uint256 remainingBalance = STORE.balanceOf({terminal: address(this), projectId: projectId, token: token});
+        // Get the project's remaining balance plus any still-held payouts that could be refunded back on retry.
+        uint256 remainingBalance = STORE.balanceOf({terminal: address(this), projectId: projectId, token: token})
+            + _totalHeldPayoutOf[projectId][token];
 
-        // Cap fee-free surplus at the remaining balance.
+        // Cap fee-free surplus at the remaining balance plus held payouts.
         if (feeFreeSurplus > remainingBalance) {
             feeFreeSurplusOf[projectId][token] = remainingBalance;
         }
@@ -2015,6 +2036,7 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
         (uint256 leftoverPayoutAmount, uint256 amountEligibleForFees) = JBPayoutSplitGroupLib.sendPayoutsToSplitGroupOf({
             splits: SPLITS,
             heldPayoutOf: heldPayoutOf,
+            totalHeldPayoutOf: _totalHeldPayoutOf,
             projectId: projectId,
             token: token,
             rulesetId: ruleset.id,
@@ -2042,14 +2064,13 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
                     leftoverPayoutAmount = netLeftoverPayoutAmount;
                 }
             } catch {
-                bytes memory reason = JBHeldSplits.boundedRevertData();
-                JBPayoutSplitGroupLib.holdOwnerPayout({
-                    heldPayoutOf: heldPayoutOf,
+                _holdOwnerPayout({
                     projectId: projectId,
                     token: token,
                     owner: projectOwner,
                     amount: leftoverPayoutAmount,
-                    reason: reason
+                    reason: JBHeldSplits.boundedRevertData(),
+                    caller: sender
                 });
                 leftoverPayoutAmount = 0;
             }
@@ -2369,5 +2390,35 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
     /// @return The fee amount.
     function _feeAmountFrom(uint256 amount) private pure returns (uint256) {
         return JBFees.standardFeeAmountFrom(amount);
+    }
+
+    /// @notice Holds a project owner's leftover payout that could not be transferred, keeping `_sendPayoutsOf` within
+    /// the non-IR stack limit.
+    /// @param projectId The ID of the project the payout is from.
+    /// @param token The token of the payout.
+    /// @param owner The project owner the payout is for.
+    /// @param amount The gross amount to hold.
+    /// @param reason The revert reason.
+    /// @param caller The address that triggered the payout.
+    function _holdOwnerPayout(
+        uint256 projectId,
+        address token,
+        address owner,
+        uint256 amount,
+        bytes memory reason,
+        address caller
+    )
+        private
+    {
+        JBPayoutSplitGroupLib.holdOwnerPayout({
+            heldPayoutOf: heldPayoutOf,
+            totalHeldPayoutOf: _totalHeldPayoutOf,
+            projectId: projectId,
+            token: token,
+            owner: owner,
+            amount: amount,
+            reason: reason,
+            caller: caller
+        });
     }
 }

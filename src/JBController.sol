@@ -67,9 +67,6 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
     /// @notice Thrown when transferring credits while the current ruleset pauses credit transfers.
     error JBController_CreditTransfersPaused(uint256 projectId, uint256 rulesetId);
 
-    /// @notice Thrown when migrating a project that still has held reserved tokens.
-    error JBController_HeldReservedTokens(uint256 heldReservedTokenBalance);
-
     /// @notice Thrown when the cash out tax rate exceeds the allowed maximum.
     error JBController_InvalidCashOutTaxRate(uint256 rate, uint256 limit);
 
@@ -172,10 +169,6 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
     mapping(uint256 projectId => mapping(address token => mapping(bytes32 splitHash => uint256 tokenCount)))
         public
         override heldReservedTokensOf;
-
-    /// @notice The total number of reserved tokens currently held across all splits for a project.
-    /// @custom:param projectId The ID of the project.
-    mapping(uint256 projectId => uint256) public override totalHeldReservedTokensOf;
 
     /// @notice The metadata URI for each project. This is typically an IPFS hash, optionally with an `ipfs://` prefix.
     /// @custom:param projectId The ID of the project to get the metadata URI of.
@@ -622,11 +615,6 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
 
         // Revert if there are pending reserved tokens that should be sent before migrating.
         if (pendingReservedTokenBalance != 0) revert JBController_PendingReservedTokens(pendingReservedTokenBalance);
-
-        // Revert if there are held reserved tokens that must be delivered before migrating, since retiring as
-        // controller revokes this contract's authority to transfer held credits or burn partial-pull remainders.
-        uint256 totalHeldReservedTokens = totalHeldReservedTokensOf[projectId];
-        if (totalHeldReservedTokens != 0) revert JBController_HeldReservedTokens(totalHeldReservedTokens);
     }
 
     /// @notice Mints new project tokens to a beneficiary. Optionally reserves a portion according to the ruleset's
@@ -760,7 +748,6 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
     function processHeldReservedTokensOf(uint256 projectId, address token, JBSplit calldata split) external override {
         (uint256 tokenCount,) =
             JBHeldSplits.take({heldOf: heldReservedTokensOf, projectId: projectId, token: token, split: split});
-        totalHeldReservedTokensOf[projectId] -= tokenCount;
 
         _sendReservedTokensToSplit({
             projectId: projectId,
@@ -768,6 +755,7 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
             split: split,
             splitTokenCount: tokenCount,
             token: IJBToken(token),
+            messageSender: _msgSender(),
             propagateRevert: true
         });
     }
@@ -1207,6 +1195,7 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
                     split: split,
                     splitTokenCount: splitTokenCount,
                     token: token,
+                    messageSender: messageSender,
                     propagateRevert: false
                 });
 
@@ -1228,6 +1217,31 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
         }
     }
 
+    /// @notice Burns reserved tokens held by this controller using the exact representation (`token` ERC-20 or
+    /// internal credits) that was distributed or held.
+    /// @dev Burning ERC-20 reserves through `TOKENS.burnERC20From` preserves internal credits backing held credit
+    /// splits on this controller. If this controller has already been migrated away from `projectId`, ERC-20 burns
+    /// fall back to transferring to `address(0xdead)` and credit burns delegate through the project's active
+    /// controller (where this contract is the credit holder).
+    /// @param projectId The ID of the project whose reserved tokens are being burned.
+    /// @param token The project's ERC-20, or the zero address for internal credits.
+    /// @param tokenCount The number of tokens to burn.
+    function _burnReservedTokens(uint256 projectId, IJBToken token, uint256 tokenCount) internal {
+        IERC165 controller = DIRECTORY.controllerOf(projectId);
+        if (token != IJBToken(address(0))) {
+            if (controller == IERC165(this)) {
+                TOKENS.burnERC20From({holder: address(this), projectId: projectId, count: tokenCount});
+            } else {
+                IERC20(address(token)).safeTransfer({to: address(0xdead), value: tokenCount});
+            }
+        } else if (controller == IERC165(this)) {
+            TOKENS.burnFrom({holder: address(this), projectId: projectId, count: tokenCount});
+        } else {
+            IJBController(address(controller))
+                .burnTokensOf({holder: address(this), projectId: projectId, tokenCount: tokenCount, memo: ""});
+        }
+    }
+
     /// @notice Send one split's share of reserved tokens.
     /// @dev When `propagateRevert` is false, a hook or terminal that reverts has its share held in
     /// `heldReservedTokensOf` for a later `processHeldReservedTokensOf`. When `propagateRevert` is true, reverts
@@ -1237,6 +1251,7 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
     /// @param split The split to send to.
     /// @param splitTokenCount The number of tokens to send.
     /// @param token The project's token, or the zero address if it only has credits.
+    /// @param messageSender The address that triggered the distribution or retry.
     /// @param propagateRevert Whether to let hook and terminal reverts bubble instead of holding the split.
     function _sendReservedTokensToSplit(
         uint256 projectId,
@@ -1244,15 +1259,16 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
         JBSplit memory split,
         uint256 splitTokenCount,
         IJBToken token,
+        address messageSender,
         bool propagateRevert
     )
         internal
     {
         // 1. If the split has a `hook`, call the hook's `processSplitWith` function.
         // 2. Otherwise, if the split has a `projectId`, try to pay the project using the split's `beneficiary`,
-        // or the `_msgSender()` if the split has no beneficiary.
+        // or the `messageSender` if the split has no beneficiary.
         // 3. Otherwise, if the split has a beneficiary, send the tokens to the split's beneficiary.
-        // 4. Otherwise, send the tokens to the `_msgSender()`.
+        // 4. Otherwise, send the tokens to the `messageSender`.
 
         // If the split has a hook, call its `processSplitWith` function.
         if (split.hook != IJBSplitHook(address(0))) {
@@ -1283,24 +1299,24 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
                             token: address(token),
                             split: split,
                             tokenCount: splitTokenCount,
-                            reason: reason
+                            reason: reason,
+                            caller: messageSender
                         });
                         return;
                     }
                 }
 
-                // For ERC-20 tokens, burn any tokens the hook did not consume.
+                // For ERC-20 tokens, burn any tokens the hook did not consume using the ERC-20-only path so held
+                // internal credits for the same project cannot be touched.
                 uint256 remaining =
                     IERC20(address(token)).allowance({owner: address(this), spender: address(split.hook)});
                 if (remaining > 0) {
                     IERC20(address(token)).forceApprove({spender: address(split.hook), value: 0});
-                    TOKENS.burnFrom({holder: address(this), projectId: projectId, count: remaining});
+                    _burnReservedTokens({projectId: projectId, token: token, tokenCount: remaining});
                 }
             } else if (propagateRevert) {
                 // Credits: no allowance mechanism exists, so transfer directly before invoking the hook.
-                TOKENS.transferCreditsFrom({
-                    holder: address(this), projectId: projectId, recipient: address(split.hook), count: splitTokenCount
-                });
+                _transferHeldCredits({projectId: projectId, recipient: address(split.hook), count: splitTokenCount});
                 split.hook.processSplitWith(context);
             } else {
                 // Credits: wrap transfer and hook invocation in a self-call so a reverting hook rolls back the credit
@@ -1315,7 +1331,8 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
                         token: address(0),
                         split: split,
                         tokenCount: splitTokenCount,
-                        reason: reason
+                        reason: reason,
+                        caller: messageSender
                     });
                     return;
                 }
@@ -1324,7 +1341,7 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
         } else {
             // Pay the project using the split's beneficiary if one was provided. Otherwise, use the message
             // sender.
-            address beneficiary = split.beneficiary != address(0) ? split.beneficiary : _msgSender();
+            address beneficiary = split.beneficiary != address(0) ? split.beneficiary : messageSender;
 
             // Reserved token splits with no project ID mint directly to the beneficiary. A non-zero project ID
             // takes the "pay another project" path, which treats the reserved tokens as revenue for the
@@ -1376,13 +1393,14 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
                             token: address(token),
                             split: split,
                             tokenCount: splitTokenCount,
-                            reason: reason
+                            reason: reason,
+                            caller: messageSender
                         });
                     }
                 }
             } else if (beneficiary == address(0xdead)) {
                 // If the split has no project ID, and the beneficiary is 0xdead, burn.
-                TOKENS.burnFrom({holder: address(this), projectId: projectId, count: splitTokenCount});
+                _burnReservedTokens({projectId: projectId, token: token, tokenCount: splitTokenCount});
             } else {
                 // If the split has no project Id, send to beneficiary.
                 _sendTokens({projectId: projectId, tokenCount: splitTokenCount, recipient: beneficiary, token: token});
@@ -1396,24 +1414,25 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
     /// @param split The split the tokens are held for, with its beneficiary already resolved.
     /// @param tokenCount The number of tokens to hold.
     /// @param reason The reason the delivery reverted.
+    /// @param caller The address that triggered the reserved token distribution.
     function _holdReservedTokens(
         uint256 projectId,
         address token,
         JBSplit memory split,
         uint256 tokenCount,
-        bytes memory reason
+        bytes memory reason,
+        address caller
     )
         internal
     {
-        totalHeldReservedTokensOf[projectId] += tokenCount;
-
         JBHeldSplits.hold({
             heldOf: heldReservedTokensOf,
             projectId: projectId,
             token: token,
             split: split,
             amount: tokenCount,
-            reason: reason
+            reason: reason,
+            caller: caller
         });
     }
 
@@ -1476,8 +1495,25 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
         if (token != IJBToken(address(0))) {
             IERC20(address(token)).safeTransfer({to: recipient, value: tokenCount});
         } else {
+            _transferHeldCredits({projectId: projectId, recipient: recipient, count: tokenCount});
+        }
+    }
+
+    /// @notice Transfers internal credits held by this controller to `recipient`, delegating through the project's
+    /// active controller if this contract has already been migrated away.
+    /// @param projectId The ID of the project the credits belong to.
+    /// @param recipient The address to receive the credits.
+    /// @param count The number of credits to transfer.
+    function _transferHeldCredits(uint256 projectId, address recipient, uint256 count) internal {
+        IERC165 controller = DIRECTORY.controllerOf(projectId);
+        if (controller == IERC165(this)) {
             TOKENS.transferCreditsFrom({
-                holder: address(this), projectId: projectId, recipient: recipient, count: tokenCount
+                holder: address(this), projectId: projectId, recipient: recipient, count: count
+            });
+        } else {
+            IJBController(address(controller))
+                .transferCreditsFrom({
+                holder: address(this), projectId: projectId, recipient: recipient, creditCount: count
             });
         }
     }

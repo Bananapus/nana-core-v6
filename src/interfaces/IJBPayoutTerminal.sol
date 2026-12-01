@@ -12,7 +12,10 @@ interface IJBPayoutTerminal is IJBTerminal {
     /// @param split The split the amount is held for, with a resolved beneficiary. Hash it to read `heldPayoutOf`.
     /// @param amount The gross amount held.
     /// @param reason The revert reason.
-    event HoldSplit(uint256 indexed projectId, address indexed token, JBSplit split, uint256 amount, bytes reason);
+    /// @param caller The address that triggered the payout.
+    event HoldSplit(
+        uint256 indexed projectId, address indexed token, JBSplit split, uint256 amount, bytes reason, address caller
+    );
 
     /// @notice A held payout was retried and delivered.
     /// @param projectId The ID of the project the payout was for.

@@ -95,7 +95,10 @@ interface IJBController is IERC165, IJBProjectUriRegistry, IJBDirectoryAccessCon
     /// `heldReservedTokensOf`.
     /// @param amount The number of tokens held.
     /// @param reason The revert reason.
-    event HoldSplit(uint256 indexed projectId, address indexed token, JBSplit split, uint256 amount, bytes reason);
+    /// @param caller The address that triggered the reserved token distribution.
+    event HoldSplit(
+        uint256 indexed projectId, address indexed token, JBSplit split, uint256 amount, bytes reason, address caller
+    );
 
     /// @notice A split hook's `processSplitWith` call reverted.
     /// @param projectId The ID of the project.
@@ -224,11 +227,6 @@ interface IJBController is IERC165, IJBProjectUriRegistry, IJBDirectoryAccessCon
     /// @param token The project's ERC-20 the tokens are held in, or the zero address for internal credits.
     /// @param splitHash `keccak256(abi.encode(split))` of the held split, as emitted in `HoldSplit`.
     function heldReservedTokensOf(uint256 projectId, address token, bytes32 splitHash) external view returns (uint256);
-
-    /// @notice The total number of reserved tokens currently held across all splits for a project.
-    /// @param projectId The ID of the project.
-    /// @return The total held reserved token count.
-    function totalHeldReservedTokensOf(uint256 projectId) external view returns (uint256);
 
     /// @notice Previews how many beneficiary and reserved tokens `mintTokensOf(...)` would produce.
     /// @param projectId The ID of the project to mint tokens for.
