@@ -262,7 +262,9 @@ interface IJBController is IERC165, IJBProjectUriRegistry, IJBDirectoryAccessCon
     )
         external;
 
-    /// @notice Removes one of the project's price feeds. Same gate as `addPriceFeedFor`.
+    /// @notice Removes one of the project's price feeds.
+    /// @dev Requires the project's owner or an operator with `ROOT` permission, and `allowAddPriceFeed` in the current
+    /// ruleset when one exists. Protocol default feeds (project ID 0) are governed directly by `JBPrices.owner()`.
     /// @param projectId The ID of the project to remove the feed from.
     /// @param pricingCurrency The currency the feed's output price is in terms of.
     /// @param unitCurrency The currency the feed prices.

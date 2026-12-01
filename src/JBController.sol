@@ -252,8 +252,9 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
     }
 
     /// @notice Removes one of the project's price feeds, so a feed that has started reverting can be taken out.
-    /// @dev Same gate as `addPriceFeedFor`: the project's owner or an operator with `ADD_PRICE_FEED` permission, and
-    /// the current ruleset must have `allowAddPriceFeed` enabled when one exists.
+    /// @dev Restricted to the project's owner or an operator with `ROOT` permission (narrower `ADD_PRICE_FEED`
+    /// operators cannot remove existing feeds), and the current ruleset must have `allowAddPriceFeed` enabled when one
+    /// exists. Protocol default feeds (project ID 0) are governed directly by `JBPrices.owner()`.
     /// @param projectId The ID of the project to remove the feed from.
     /// @param pricingCurrency The currency the feed's output price is in terms of.
     /// @param unitCurrency The currency the feed prices.
@@ -267,9 +268,10 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
         external
         override
     {
-        // Enforce permissions.
+        // Enforce permissions: removing an existing feed requires ROOT so ADD_PRICE_FEED operators cannot swap out
+        // primary feeds.
         _requirePermissionFrom({
-            account: _ownerOf(projectId), projectId: projectId, permissionId: JBPermissionIds.ADD_PRICE_FEED
+            account: _ownerOf(projectId), projectId: projectId, permissionId: JBPermissionIds.ROOT
         });
 
         JBRuleset memory ruleset = _currentRulesetOf(projectId);

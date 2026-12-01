@@ -13,12 +13,13 @@ import {IJBPriceFeed} from "./interfaces/IJBPriceFeed.sol";
 import {IJBPrices} from "./interfaces/IJBPrices.sol";
 import {IJBProjects} from "./interfaces/IJBProjects.sol";
 
-/// @notice Resolves protocol currency conversions from append-only project and default price feeds.
-/// @dev Each feed prices one unit of `unitCurrency` in `pricingCurrency`. Feeds cannot be changed or removed once
-/// added. Later feeds for the same exact pair act as backups when earlier feeds return zero; a reverting feed reverts
-/// the lookup. Project-specific feeds are checked before project ID 0 defaults, and inverse prices are derived at read
-/// time when only the opposite direction is configured. If no configured feed returns a non-zero price, the read
-/// reverts instead of guessing.
+/// @notice Resolves protocol currency conversions from ordered project and default price feeds.
+/// @dev Each feed prices one unit of `unitCurrency` in `pricingCurrency`. Feeds are added in priority order and can be
+/// removed by the registering authority (project ID 0 defaults by `JBPrices.owner()`, project feeds by the project's
+/// controller) if a feed begins reverting. Later feeds for the same exact pair act as backups when earlier feeds return
+/// zero; a reverting feed reverts the lookup. Project-specific feeds are checked before project ID 0 defaults, and
+/// inverse prices are derived at read time when only the opposite direction is configured. If no configured feed
+/// returns a non-zero price, the read reverts instead of guessing.
 contract JBPrices is JBControlled, JBPermissioned, ERC2771Context, Ownable, IJBPrices {
     //*********************************************************************//
     // --------------------------- custom errors ------------------------- //
@@ -29,6 +30,8 @@ contract JBPrices is JBControlled, JBPermissioned, ERC2771Context, Ownable, IJBP
 
     /// @notice Thrown when no configured price feed can be found for the requested currency pair.
     error JBPrices_PriceFeedNotFound(uint256 projectId, uint256 pricingCurrency, uint256 unitCurrency);
+
+    /// @notice Thrown when removing a price feed that is not registered for the given project and currency pair.
     error JBPrices_PriceFeedNotRegistered(IJBPriceFeed feed);
 
     /// @notice Thrown when the provided price feed is the zero address.
@@ -59,7 +62,8 @@ contract JBPrices is JBControlled, JBPermissioned, ERC2771Context, Ownable, IJBP
     //*********************************************************************//
 
     /// @notice Price feeds available to each project for each exact currency pair.
-    /// @dev The array is append-only. Index 0 remains the primary feed, and later indexes are backups.
+    /// @dev Stored in priority order: index 0 is the primary feed and later indexes are backups. Feeds can be removed
+    /// via `removePriceFeedFor` while preserving relative order.
     /// @custom:param projectId The ID of the project the feed applies to. Project ID 0 stores protocol defaults.
     /// @custom:param pricingCurrency The currency the feed's returned price is denominated in.
     /// @custom:param unitCurrency The currency whose unit is priced by the feed.
@@ -96,12 +100,12 @@ contract JBPrices is JBControlled, JBPermissioned, ERC2771Context, Ownable, IJBP
     // ---------------------- external transactions ---------------------- //
     //*********************************************************************//
 
-    /// @notice Adds an append-only price feed for a project's exact currency pair.
+    /// @notice Adds a price feed for a project's exact currency pair.
     /// @dev Project ID 0 stores protocol defaults and can only be configured by this contract's owner. Non-zero
     /// project IDs can only be configured by that project's controller. The feed is stored only for the exact
     /// `pricingCurrency`/`unitCurrency` direction; the opposite direction is derived by `pricePerUnitOf` when needed.
-    /// @dev Later feeds for the same exact pair are backups. The existing feeds remain preferred, and this function
-    /// rejects duplicate feed addresses for the exact pair.
+    /// @dev Later feeds for the same exact pair are backups. Existing feeds remain preferred unless removed via
+    /// `removePriceFeedFor`, and this function rejects duplicate feed addresses for the exact pair.
     /// @param projectId The ID of the project to add the feed for, or 0 to add a protocol default.
     /// @param pricingCurrency The currency that the feed's returned price is denominated in.
     /// @param unitCurrency The currency whose unit is priced by the feed.
@@ -133,7 +137,7 @@ contract JBPrices is JBControlled, JBPermissioned, ERC2771Context, Ownable, IJBP
             projectId: projectId, pricingCurrency: pricingCurrency, unitCurrency: unitCurrency, feed: feed
         });
 
-        // Keep existing feeds immutable: appending preserves the primary feed and adds this feed as the last fallback.
+        // Appending preserves the primary feed and adds this feed as the last fallback.
         _priceFeedsFor[projectId][pricingCurrency][unitCurrency].push(feed);
 
         emit AddPriceFeed({
