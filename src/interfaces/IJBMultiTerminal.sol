@@ -3,7 +3,6 @@ pragma solidity ^0.8.0;
 
 import {IJBCashOutTerminal} from "./IJBCashOutTerminal.sol";
 import {IJBDirectory} from "./IJBDirectory.sol";
-import {IJBFailedFeeTerminal} from "./IJBFailedFeeTerminal.sol";
 import {IJBFeeTerminal} from "./IJBFeeTerminal.sol";
 import {IJBPayoutTerminal} from "./IJBPayoutTerminal.sol";
 import {IJBPermitTerminal} from "./IJBPermitTerminal.sol";
@@ -16,14 +15,7 @@ import {IJBTokens} from "./IJBTokens.sol";
 /// @notice The interface for the protocol's multi-token payment terminal. Accepts ETH and ERC-20 payments, processes
 /// cash outs (token redemptions), distributes payouts to splits, manages surplus allowance withdrawals, and handles
 /// the 2.5% protocol fee lifecycle. The primary entry point for all fund movement in Juicebox.
-interface IJBMultiTerminal is
-    IJBTerminal,
-    IJBFeeTerminal,
-    IJBFailedFeeTerminal,
-    IJBCashOutTerminal,
-    IJBPayoutTerminal,
-    IJBPermitTerminal
-{
+interface IJBMultiTerminal is IJBTerminal, IJBFeeTerminal, IJBCashOutTerminal, IJBPayoutTerminal, IJBPermitTerminal {
     /// @notice The directory of terminals and controllers for projects.
     function DIRECTORY() external view returns (IJBDirectory);
 
