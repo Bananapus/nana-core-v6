@@ -42,6 +42,8 @@ import {JBAfterCashOutRecordedContext} from "./structs/JBAfterCashOutRecordedCon
 import {JBAfterPayRecordedContext} from "./structs/JBAfterPayRecordedContext.sol";
 import {JBCashOutHookSpecification} from "./structs/JBCashOutHookSpecification.sol";
 import {JBFee} from "./structs/JBFee.sol";
+import {JBHeldFeeBucket} from "./structs/JBHeldFeeBucket.sol";
+import {JBHeldFeeQueue} from "./structs/JBHeldFeeQueue.sol";
 import {JBPayHookSpecification} from "./structs/JBPayHookSpecification.sol";
 import {JBRuleset} from "./structs/JBRuleset.sol";
 import {JBSingleAllowance} from "./structs/JBSingleAllowance.sol";
@@ -105,6 +107,10 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
     /// @notice Thrown when the terminal being migrated to does not accept the same token.
     error JBMultiTerminal_TerminalTokensIncompatible(uint256 projectId, address token, IJBTerminal terminal);
 
+    /// @notice Thrown when removing an accounting context while held payouts, held fees, or failed fees remain
+    /// pending for the project and token.
+    error JBMultiTerminal_TokenHasPendingObligations(uint256 projectId, address token);
+
     /// @notice Thrown when the terminal does not accept the given token.
     error JBMultiTerminal_TokenNotAccepted(address token);
 
@@ -135,9 +141,6 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
     //*********************************************************************//
     // ------------------------ internal constants ----------------------- //
     //*********************************************************************//
-
-    /// @notice The number of seconds fees can be held for.
-    uint256 internal constant _FEE_HOLDING_SECONDS = 2_419_200; // 28 days
 
     /// @notice Domain separator for transient per-token accepted ERC-20 inflow accumulators.
     bytes32 internal constant _TINBOUND_SLOT_SEED = keccak256("JBMultiTerminal.tInbound");
@@ -174,7 +177,7 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
     // --------------------- public stored properties -------------------- //
     //*********************************************************************//
 
-    /// @notice Net fee amounts that failed processing, held separately from refundable `_heldFeesOf` until retried
+    /// @notice Net fee amounts that failed processing, held separately from refundable held-fee buckets until retried
     /// via `processFailedFeeOf`.
     /// @custom:param projectId The ID of the project the fee was for.
     /// @custom:param token The token the fee is denominated in.
@@ -212,17 +215,25 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
     // --------------------- internal stored properties ------------------ //
     //*********************************************************************//
 
-    /// @notice Fees currently held for each project.
-    /// @dev Projects can temporarily hold fees and unlock them later by adding funds to the project's balance.
-    /// @dev Held fees can be processed at any time by this terminal's owner.
+    /// @notice Each project's held-fee bucket indexed by unlock day.
+    /// @dev Buckets coalesce all fees held on the same day into a single slot linked in chronological order.
     /// @custom:param projectId The ID of the project holding fees.
     /// @custom:param token The token the fees are held in.
-    mapping(uint256 projectId => mapping(address token => JBFee[])) internal _heldFeesOf;
+    /// @custom:param unlockDay The UTC day number (`timestamp / 1 days`) when the bucket unlocks for processing.
+    mapping(uint256 projectId => mapping(address token => mapping(uint32 unlockDay => JBHeldFeeBucket))) internal
+        _heldFeeBucketOf;
 
-    /// @notice The next index to use when processing a next held fee.
+    /// @notice The head and tail unlock days of each project's singly linked held-fee queue.
     /// @custom:param projectId The ID of the project holding fees.
     /// @custom:param token The token the fees are held in.
-    mapping(uint256 projectId => mapping(address token => uint256)) internal _nextHeldFeeIndexOf;
+    mapping(uint256 projectId => mapping(address token => JBHeldFeeQueue)) internal _heldFeeQueueOf;
+
+    /// @notice The total net amount of failed fees awaiting retry for each project and token across all beneficiaries.
+    /// @dev Maintained as a running aggregate alongside `failedFeeOf` so `removeAccountingContextOf` can verify zero
+    /// pending failed fees in O(1).
+    /// @custom:param projectId The ID of the project.
+    /// @custom:param token The token the failed fees are denominated in.
+    mapping(uint256 projectId => mapping(address token => uint256 amount)) internal _totalFailedFeeOf;
 
     /// @notice The total gross amount of held payouts currently pending retry for each project and token.
     /// @dev Included in `_capFeeFreeSurplus` and `migrateBalanceOf` so fee-free attribution survives while a held
@@ -670,9 +681,10 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
 
         // Terminal migration intentionally does not transfer held fees. Held fees belong to the
         // fee beneficiary (project #1), not the migrating project. They unlock after 28 days regardless of terminal.
-        // After migration, `processHeldFeesOf()` on this terminal still works — it reads from `_heldFeesOf` and
-        // sends fees to the fee project terminal. The migrated project's balance on this terminal is zero, but held
-        // fees are backed by the terminal's own token balance (not the project's recorded balance).
+        // After migration, `processHeldFeesOf()` on this terminal still works — it reads from `_heldFeeQueueOf` and
+        // `_heldFeeBucketOf` and sends fees to the fee project terminal. The migrated project's balance on this
+        // terminal is zero, but held fees are backed by the terminal's own token balance (not the project's recorded
+        // balance).
         // Record the migration in the store.
         balance = STORE.recordTerminalMigration({projectId: projectId, token: token});
 
@@ -790,6 +802,10 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
         }
 
         delete failedFeeOf[projectId][token][beneficiary];
+        // `_totalFailedFeeOf` tracks the sum of all `failedFeeOf` entries for `(projectId, token)`.
+        unchecked {
+            _totalFailedFeeOf[projectId][token] -= fee;
+        }
 
         IJBTerminal feeTerminal = _primaryTerminalOf({projectId: JBConstants.FEE_BENEFICIARY_PROJECT_ID, token: token});
 
@@ -802,71 +818,65 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
         });
     }
 
-    /// @notice Processes held fees for a project, sending them to the protocol's fee project. Fees are held for 28 days
-    /// after a payout — processing them finalizes the fee payment.
-    /// @dev Only processes fees whose `unlockTimestamp` has passed. Stops early if it encounters a still-locked fee.
-    /// @dev Reentrancy-safe: re-reads `_nextHeldFeeIndexOf` from storage each iteration and advances the index before
-    /// the external `_processFee` call, preventing double-processing.
+    /// @notice Processes held fees for a project, sending them to the protocol's fee project. Fees are held in daily
+    /// unlock buckets for at least 28 full days after a payout — processing them finalizes the fee payment.
+    /// @dev Only processes buckets whose unlock day has arrived (`unlockDay <= currentDay`). Stops early if it
+    /// encounters a still-locked bucket.
+    /// @dev Reentrancy-safe: re-reads `_heldFeeQueueOf[projectId][token].headDay` from storage each iteration and
+    /// deletes the bucket while advancing `headDay` before the external `_processFee` call, preventing
+    /// double-processing.
     /// @dev If `_processFee` reverts (fee terminal rejects), the net fee is moved to `failedFeeOf` for a later retry
     /// through `processFailedFeeOf` and the queue advances past it, so a stuck fee never blocks the ones behind it,
-    /// never grows `_heldFeesOf`, and is never forgiven. `FeeReverted` and `HoldFailedFee` events are emitted.
+    /// never grows held-fee storage, and is never forgiven. `FeeReverted` and `HoldFailedFee` events are emitted.
     /// @param projectId The ID of the project to process held fees for.
     /// @param token The token to process held fees for.
-    /// @param count The number of fees to process.
+    /// @param count The maximum number of queued unlock-day buckets to process.
     function processHeldFeesOf(uint256 projectId, address token, uint256 count) external override {
         // Keep a reference to the terminal that'll receive the fees.
         IJBTerminal feeTerminal = _primaryTerminalOf({projectId: JBConstants.FEE_BENEFICIARY_PROJECT_ID, token: token});
 
-        // Process each fee. Re-read the index and array length from storage each iteration to account for reentrant
-        // calls that may have already advanced the index or cleaned up the array.
+        // Buckets whose unlock day is at or before `currentDay` have completed at least 28 full days of hold.
+        // forge-lint: disable-next-line(unsafe-typecast)
+        uint32 currentDay = uint32(block.timestamp / 1 days);
+
+        // Process each unlocked day bucket. Re-read `headDay` from storage each iteration to account for reentrant
+        // calls that may have already advanced the queue.
         for (uint256 i; i < count;) {
-            // Read the current index from storage (not a cached value) to prevent reentrancy from
-            // causing double-processing.
-            uint256 currentIndex = _nextHeldFeeIndexOf[projectId][token];
+            JBHeldFeeQueue storage queue = _heldFeeQueueOf[projectId][token];
+            uint32 day = queue.headDay;
 
-            // If all fees have been processed, break to cleanup.
-            if (currentIndex >= _heldFeesOf[projectId][token].length) break;
+            // Stop when the queue is empty or the earliest bucket has not unlocked yet.
+            if (day == 0 || day > currentDay) break;
 
-            // Keep a reference to the held fee being iterated on.
-            JBFee memory heldFee = _heldFeesOf[projectId][token][currentIndex];
+            // Snapshot the bucket before popping it from the queue.
+            JBHeldFeeBucket memory bucket = _heldFeeBucketOf[projectId][token][day];
 
-            // Can't process fees that aren't yet unlocked. Fees unlock sequentially in the array, so nothing left to do
-            // if the current fee isn't yet unlocked.
-            // forge-lint: disable-next-line(block-timestamp)
-            if (heldFee.unlockTimestamp > block.timestamp) break;
-
-            // Delete the entry and advance the index *before* the external call. This is intentional:
-            // 1. It prevents reentrancy from reprocessing the same fee.
+            // Delete the bucket and advance the queue head *before* the external call:
+            // 1. Prevents reentrancy from reprocessing the same bucket.
             // 2. If `_processFee` fails (try-catch), the net fee is recorded in `failedFeeOf` while this queue
             //    advances cleanly with zero storage growth and no head-of-line blocking.
-            delete _heldFeesOf[projectId][token][currentIndex];
-            // `currentIndex` was proven to be within the held-fee array.
-            unchecked {
-                _nextHeldFeeIndexOf[projectId][token] = currentIndex + 1;
-            }
+            delete _heldFeeBucketOf[projectId][token][day];
+            queue.headDay = bucket.nextDay;
+            if (bucket.nextDay == 0) queue.tailDay = 0;
 
-            // Process the standard fee on the original gross amount recorded when the held fee was created.
-            _processFee({
-                projectId: projectId,
-                token: token,
-                amount: _feeAmountFrom(heldFee.amount),
-                beneficiary: heldFee.beneficiary,
-                feeTerminal: feeTerminal,
-                wasHeld: true
-            });
+            // Skip buckets already fully refunded via `addToBalanceOf` (still bounded by `count` iterations).
+            if (bucket.amount != 0) {
+                uint256 feeAmount = _feeAmountFrom(bucket.amount);
+                if (feeAmount != 0) {
+                    _processFee({
+                        projectId: projectId,
+                        token: token,
+                        amount: feeAmount,
+                        beneficiary: _ownerOf(projectId),
+                        feeTerminal: feeTerminal,
+                        wasHeld: true
+                    });
+                }
+            }
 
             unchecked {
                 ++i;
             }
-        }
-
-        // If all held fees have been processed, reset the array and index entirely to bound storage growth.
-        if (
-            _nextHeldFeeIndexOf[projectId][token] >= _heldFeesOf[projectId][token].length
-                && _heldFeesOf[projectId][token].length > 0
-        ) {
-            delete _heldFeesOf[projectId][token];
-            delete _nextHeldFeeIndexOf[projectId][token];
         }
     }
 
@@ -938,6 +948,32 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
                 shouldHoldFees: false
             });
         }
+    }
+
+    /// @notice Removes an accounting context for a project's token once its balance and pending obligations are zero.
+    /// @dev Only the project's owner or an operator with `ADD_ACCOUNTING_CONTEXTS` permission can call this. Requires
+    /// zero held payouts, zero queued held-fee buckets, and zero failed fees so retiring a token cannot strand pending
+    /// terminal obligations.
+    /// @param projectId The ID of the project to remove the accounting context from.
+    /// @param token The token whose accounting context should be removed.
+    function removeAccountingContextOf(uint256 projectId, address token) external override {
+        // Enforce permissions (owner, root operator, or operator with `ADD_ACCOUNTING_CONTEXTS`).
+        _requirePermissionFrom({
+            account: _ownerOf(projectId), projectId: projectId, permissionId: JBPermissionIds.ADD_ACCOUNTING_CONTEXTS
+        });
+
+        // Require all pending terminal obligations for this token to be cleared before retiring the accounting context.
+        if (
+            _totalHeldPayoutOf[projectId][token] != 0 || _heldFeeQueueOf[projectId][token].headDay != 0
+                || _totalFailedFeeOf[projectId][token] != 0
+        ) {
+            revert JBMultiTerminal_TokenHasPendingObligations({projectId: projectId, token: token});
+        }
+
+        // Remove the accounting context in the store (verifies the context exists and its recorded balance is zero).
+        STORE.recordRemovedAccountingContextOf({projectId: projectId, token: token});
+
+        emit RemoveAccountingContext({projectId: projectId, token: token, caller: _msgSender()});
     }
 
     /// @notice Distributes funds from a project's balance to its payout split recipients, up to the current ruleset's
@@ -1098,11 +1134,15 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
         override
         returns (JBFee[] memory)
     {
+        // Avoid resolving project ownership when no held-fee buckets are queued or zero entries were requested.
+        if (count == 0 || _heldFeeQueueOf[projectId][token].headDay == 0) return new JBFee[](0);
+
         return JBHeldFees.viewHeldFees({
-            heldFeesOf: _heldFeesOf,
-            nextHeldFeeIndexOf: _nextHeldFeeIndexOf,
+            heldFeeQueueOf: _heldFeeQueueOf,
+            heldFeeBucketOf: _heldFeeBucketOf,
             projectId: projectId,
             token: token,
+            beneficiary: _ownerOf(projectId),
             count: count
         });
     }
@@ -2013,7 +2053,7 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
     /// @dev A failed fee route must not trap payouts, cash outs, allowances or terminal migration, but it must not
     /// change who ends up with the fee either: the outcome of a fee route can depend on the gas the caller chose, so
     /// a forgiven fee would be a fee anyone can waive. On failure the net fee is recorded in `failedFeeOf` (separate
-    /// from refundable `_heldFeesOf`) and `processFailedFeeOf` retries it.
+    /// from refundable held-fee buckets) and `processFailedFeeOf` retries it.
     function _processFee(
         uint256 projectId,
         address token,
@@ -2046,9 +2086,10 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
                 caller: _msgSender()
             });
 
-            // Record the net fee separately from refundable `_heldFeesOf` so it cannot be returned via
+            // Record the net fee separately from refundable held-fee buckets so it cannot be returned via
             // `addToBalanceOf(..., shouldReturnHeldFees: true)` and is never subject to uint224 gross-amount limits.
             failedFeeOf[projectId][token][beneficiary] += amount;
+            _totalFailedFeeOf[projectId][token] += amount;
 
             emit HoldFailedFee({
                 projectId: projectId, token: token, beneficiary: beneficiary, amount: amount, caller: _msgSender()
@@ -2060,24 +2101,15 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
     /// @param projectId The ID of the project holding the fee.
     /// @param token The token the fee is held in.
     /// @param amount The gross amount the fee will be taken from.
-    /// @param beneficiary The address that will receive fee project tokens when the fee is processed.
-    /// @param unlockTimestamp When the fee can be processed.
-    function _holdFee(
-        uint256 projectId,
-        address token,
-        uint256 amount,
-        address beneficiary,
-        uint256 unlockTimestamp
-    )
-        internal
-    {
+    /// @param beneficiary The address emitted as the fee beneficiary in `HoldFee`.
+    function _holdFee(uint256 projectId, address token, uint256 amount, address beneficiary) internal {
         JBHeldFees.hold({
-            heldFeesOf: _heldFeesOf,
+            heldFeeQueueOf: _heldFeeQueueOf,
+            heldFeeBucketOf: _heldFeeBucketOf,
             projectId: projectId,
             token: token,
             amount: amount,
             beneficiary: beneficiary,
-            unlockTimestamp: unlockTimestamp,
             caller: _msgSender()
         });
     }
@@ -2102,8 +2134,8 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
     /// decimals as the token's accounting context.
     function _returnHeldFees(uint256 projectId, address token, uint256 amount) internal returns (uint256) {
         return JBHeldFees.returnHeldFees({
-            heldFeesOf: _heldFeesOf,
-            nextHeldFeeIndexOf: _nextHeldFeeIndexOf,
+            heldFeeQueueOf: _heldFeeQueueOf,
+            heldFeeBucketOf: _heldFeeBucketOf,
             projectId: projectId,
             token: token,
             amount: amount,
@@ -2248,14 +2280,9 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
         feeAmount = _feeAmountFrom(amount);
 
         if (shouldHoldFees) {
-            // Store the gross amount so future repayments can recover the corresponding fee.
-            _holdFee({
-                projectId: projectId,
-                token: token,
-                amount: amount,
-                beneficiary: beneficiary,
-                unlockTimestamp: block.timestamp + _FEE_HOLDING_SECONDS
-            });
+            // Store the gross amount in the current day's unlock bucket so future repayments can recover the
+            // corresponding fee.
+            _holdFee({projectId: projectId, token: token, amount: amount, beneficiary: beneficiary});
         } else {
             // Resolve the fee project's terminal for this token and process the fee immediately.
             IJBTerminal feeTerminal =

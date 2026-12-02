@@ -16,6 +16,12 @@ import {IJBTokens} from "./IJBTokens.sol";
 /// cash outs (token redemptions), distributes payouts to splits, manages surplus allowance withdrawals, and handles
 /// the 2.5% protocol fee lifecycle. The primary entry point for all fund movement in Juicebox.
 interface IJBMultiTerminal is IJBTerminal, IJBFeeTerminal, IJBCashOutTerminal, IJBPayoutTerminal, IJBPermitTerminal {
+    /// @notice An accounting context was removed for a project's token.
+    /// @param projectId The ID of the project the accounting context was removed from.
+    /// @param token The token whose accounting context was removed.
+    /// @param caller The address that removed the accounting context.
+    event RemoveAccountingContext(uint256 indexed projectId, address indexed token, address caller);
+
     /// @notice The directory of terminals and controllers for projects.
     function DIRECTORY() external view returns (IJBDirectory);
 
@@ -40,4 +46,9 @@ interface IJBMultiTerminal is IJBTerminal, IJBFeeTerminal, IJBCashOutTerminal, I
     /// @param token The token that was received.
     /// @return The cumulative unconsumed fee-free surplus tracked for the (project, token) pair.
     function feeFreeSurplusOf(uint256 projectId, address token) external view returns (uint256);
+
+    /// @notice Removes an accounting context for a project's token once its balance and pending obligations are zero.
+    /// @param projectId The ID of the project to remove the accounting context from.
+    /// @param token The token whose accounting context should be removed.
+    function removeAccountingContextOf(uint256 projectId, address token) external;
 }
