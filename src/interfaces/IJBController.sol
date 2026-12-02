@@ -151,9 +151,6 @@ interface IJBController is IERC165, IJBProjectUriRegistry, IJBDirectoryAccessCon
     /// @notice The contract that stores fund access limits for each project.
     function FUND_ACCESS_LIMITS() external view returns (IJBFundAccessLimits);
 
-    /// @notice The address of the contract that manages omnichain ruleset ops.
-    function OMNICHAIN_RULESET_OPERATOR() external view returns (address);
-
     /// @notice The contract that stores prices for each project.
     function PRICES() external view returns (IJBPrices);
 

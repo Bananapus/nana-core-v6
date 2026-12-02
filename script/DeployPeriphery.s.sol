@@ -30,15 +30,6 @@ contract DeployPeriphery is Script, Sphinx {
     /// the same bytecode.
     uint256 private constant _CORE_DEPLOYMENT_NONCE = 6;
 
-    /// @notice The address of the omnichain ruleset operator contract (e.g. JBOmnichainDeployer).
-    /// @dev TRUST ASSUMPTION: This address is granted implicit permission to launch rulesets, set terminals, and queue
-    /// rulesets on any project via the JBController (bypassing normal JBPermissions checks). A compromised or
-    /// incorrect operator address could manipulate any project's rulesets across chains.
-    /// @dev This address should correspond to the deterministic CREATE2 deployment of the omnichain deployer contract
-    /// from the nana-omnichain-deployers-v6 repository. This script only enforces that the address is nonzero, so
-    /// operators must verify it matches the intended deployment on every target chain before running this script.
-    address private constant _OMNICHAIN_RULESET_OPERATOR = address(0x8f5DED85c40b50d223269C1F922A056E72101590);
-
     function configureSphinx() public override {
         sphinxConfig.projectName = "nana-core-v6";
         sphinxConfig.mainnets = ["ethereum", "optimism", "base", "arbitrum"];
@@ -59,10 +50,6 @@ contract DeployPeriphery is Script, Sphinx {
     }
 
     function deploy() public sphinx {
-        // Validate the omnichain ruleset operator is set. See TRUST ASSUMPTION above. This is intentionally a
-        // nonzero-only check; correctness of the configured operator is verified out of band.
-        require(_OMNICHAIN_RULESET_OPERATOR != address(0), "Omnichain ruleset operator not set");
-
         // Deploy the ETH/USD price feed.
         IJBPriceFeed feed;
 
@@ -232,7 +219,6 @@ contract DeployPeriphery is Script, Sphinx {
                         rulesets: core.rulesets,
                         splits: core.splits,
                         tokens: core.tokens,
-                        omnichainRulesetOperator: _OMNICHAIN_RULESET_OPERATOR,
                         trustedForwarder: trustedForwarder
                     })
                 ),
