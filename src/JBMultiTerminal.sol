@@ -107,8 +107,16 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
     /// @notice Thrown when the terminal does not accept the given token.
     error JBMultiTerminal_TokenNotAccepted(address token);
 
+    /// @notice Thrown when an outbound ERC-20 transfer targets this terminal itself, which would leave funds stranded
+    /// after accounting decrements the project balance.
+    error JBMultiTerminal_TransferToSelf(address token);
+
     /// @notice Thrown when a value is less than the required minimum.
     error JBMultiTerminal_UnderMin(uint256 value, uint256 min);
+
+    /// @notice Thrown when an outbound ERC-20 transfer debits more than the requested amount from this terminal,
+    /// protecting other projects' custody from over-debiting tokens.
+    error JBMultiTerminal_UnexpectedTransferDebit(address token, uint256 expected, uint256 actual);
 
     //*********************************************************************//
     // ------------------------ internal constants ----------------------- //
@@ -617,8 +625,13 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
             revert JBMultiTerminal_TerminalMigrationToSelf({projectId: projectId, token: token});
         }
 
-        // The terminal being migrated to must accept the same token as this terminal.
-        if (to.accountingContextForTokenOf({projectId: projectId, token: token}).currency == 0) {
+        // The terminal being migrated to must accept the same token with matching decimals and a configured currency.
+        JBAccountingContext memory srcContext = _accountingContextOf({projectId: projectId, token: token});
+        JBAccountingContext memory destContext = to.accountingContextForTokenOf({projectId: projectId, token: token});
+        if (
+            destContext.currency == 0 || destContext.token != srcContext.token
+                || destContext.decimals != srcContext.decimals
+        ) {
             revert JBMultiTerminal_TerminalTokensIncompatible({projectId: projectId, token: token, terminal: to});
         }
 
@@ -2198,7 +2211,27 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
             // If the token is the native token, transfer natively.
             if (token == JBConstants.NATIVE_TOKEN) return Address.sendValue({recipient: to, amount: amount});
 
-            return IERC20(token).safeTransfer({to: to, value: amount});
+            // Reject self-transfers so an outbound payout or cash out cannot debit accounting without moving custody.
+            if (to == address(this)) revert JBMultiTerminal_TransferToSelf(token);
+
+            // Measure the balance delta across the ERC-20 transfer so a token cannot debit more than requested from
+            // shared terminal custody.
+            uint256 balanceBefore = _balanceOf(token);
+            IERC20(token).safeTransfer({to: to, value: amount});
+            uint256 balanceAfter = _balanceOf(token);
+
+            if (balanceAfter < balanceBefore) {
+                uint256 actual;
+                // Guarded by the comparison above.
+                unchecked {
+                    actual = balanceBefore - balanceAfter;
+                }
+                if (actual > amount) {
+                    revert JBMultiTerminal_UnexpectedTransferDebit({token: token, expected: amount, actual: actual});
+                }
+            }
+
+            return;
         }
 
         // If there's sufficient approval, transfer normally.
