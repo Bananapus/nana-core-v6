@@ -41,6 +41,7 @@ import {JBAccountingContext} from "./structs/JBAccountingContext.sol";
 import {JBAfterCashOutRecordedContext} from "./structs/JBAfterCashOutRecordedContext.sol";
 import {JBAfterPayRecordedContext} from "./structs/JBAfterPayRecordedContext.sol";
 import {JBCashOutHookSpecification} from "./structs/JBCashOutHookSpecification.sol";
+import {JBCashOutSettlement} from "./structs/JBCashOutSettlement.sol";
 import {JBFee} from "./structs/JBFee.sol";
 import {JBHeldFeeBucket} from "./structs/JBHeldFeeBucket.sol";
 import {JBHeldFeeQueue} from "./structs/JBHeldFeeQueue.sol";
@@ -1163,7 +1164,10 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
         });
     }
 
-    /// @notice Simulates a cash out without modifying state to preview how many tokens a holder would reclaim.
+    /// @notice Simulates a cash out without modifying state to preview how many terminal tokens a beneficiary would
+    /// receive after protocol fees.
+    /// @dev Shares fee and `feeFreeSurplusOf` logic with `cashOutTokensOf` via `_computeCashOutFee` so previewed net
+    /// output matches execution.
     /// @param holder The address cashing out tokens.
     /// @param projectId The ID of the project cashing out tokens.
     /// @param cashOutCount The number of project tokens to cash out.
@@ -1171,7 +1175,8 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
     /// @param beneficiary The address that would receive the reclaimed tokens.
     /// @param metadata Extra data to send to the data hook and cash out hooks.
     /// @return ruleset The project's current ruleset.
-    /// @return reclaimAmount The amount of tokens that would be reclaimed from the project's surplus.
+    /// @return reclaimAmount The net amount of terminal tokens that would be delivered to `beneficiary` after any
+    /// applicable protocol fee.
     /// @return cashOutTaxRate The cash out tax rate that would be applied.
     /// @return hookSpecifications Any cash out hook specifications from the data hook.
     function previewCashOutFrom(
@@ -1192,16 +1197,58 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
             JBCashOutHookSpecification[] memory hookSpecifications
         )
     {
-        bool feeless = _isFeeless({addr: beneficiary, projectId: projectId});
-        (ruleset, reclaimAmount, cashOutTaxRate, hookSpecifications) = STORE.previewCashOutFrom({
-            terminal: address(this),
+        JBCashOutSettlement memory settlement;
+        (ruleset, settlement, cashOutTaxRate, hookSpecifications) = _previewCashOutSettlementFrom({
             holder: holder,
             projectId: projectId,
             cashOutCount: cashOutCount,
             tokenToReclaim: tokenToReclaim,
-            beneficiaryIsFeeless: feeless,
+            beneficiary: beneficiary,
             metadata: metadata
         });
+        reclaimAmount = settlement.deliveredOutput;
+    }
+
+    /// @notice Simulates a cash out without modifying state and returns the full settlement breakdown, separating
+    /// burned project tokens, bonding-curve pricing inputs, gross reclaim, protocol fee (accounting for
+    /// `feeFreeSurplusOf` and feeless status), and net beneficiary delivery.
+    /// @param holder The address cashing out tokens.
+    /// @param projectId The ID of the project cashing out tokens.
+    /// @param cashOutCount The number of project tokens to cash out.
+    /// @param tokenToReclaim The token to reclaim from the project's surplus.
+    /// @param beneficiary The address that would receive the reclaimed tokens.
+    /// @param metadata Extra data to send to the data hook and cash out hooks.
+    /// @return ruleset The project's current ruleset.
+    /// @return settlement The full burn, pricing, gross reclaim, protocol fee, and net delivery breakdown.
+    /// @return cashOutTaxRate The cash out tax rate that would be applied.
+    /// @return hookSpecifications Any cash out hook specifications from the data hook.
+    function previewCashOutSettlementFrom(
+        address holder,
+        uint256 projectId,
+        uint256 cashOutCount,
+        address tokenToReclaim,
+        address payable beneficiary,
+        bytes calldata metadata
+    )
+        external
+        view
+        override
+        returns (
+            JBRuleset memory ruleset,
+            JBCashOutSettlement memory settlement,
+            uint256 cashOutTaxRate,
+            JBCashOutHookSpecification[] memory hookSpecifications
+        )
+    {
+        (ruleset, settlement, cashOutTaxRate, hookSpecifications) =
+            _previewCashOutSettlementFrom({
+                holder: holder,
+                projectId: projectId,
+                cashOutCount: cashOutCount,
+                tokenToReclaim: tokenToReclaim,
+                beneficiary: beneficiary,
+                metadata: metadata
+            });
     }
 
     /// @notice Simulates a payment without modifying state to preview the project tokens a payer would receive.
@@ -1535,31 +1582,14 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
 
         // Send the reclaimed funds to the beneficiary.
         if (reclaimAmount != 0) {
-            // Determine if a fee should be taken. Fees are not taken if the beneficiary is feeless.
-            if (!beneficiaryIsFeeless) {
-                if (cashOutTaxRate != 0) {
-                    // Non-zero tax: fees apply to the full reclaim amount.
-                    uint256 fee = _feeAmountFrom(reclaimAmount);
-                    totalFeeAmount += fee;
-                    unchecked {
-                        reclaimAmount -= fee;
-                    }
-                } else {
-                    // Zero tax: fees apply only up to the fee-free surplus (round-trip prevention).
-                    uint256 feeFreeSurplus = feeFreeSurplusOf[projectId][tokenToReclaim];
-                    if (feeFreeSurplus != 0) {
-                        uint256 feeableAmount = reclaimAmount < feeFreeSurplus ? reclaimAmount : feeFreeSurplus;
-                        unchecked {
-                            feeFreeSurplusOf[projectId][tokenToReclaim] = feeFreeSurplus - feeableAmount;
-                        }
-                        uint256 fee = _feeAmountFrom(feeableAmount);
-                        totalFeeAmount += fee;
-                        unchecked {
-                            reclaimAmount -= fee;
-                        }
-                    }
-                }
-            }
+            // Apply the shared cash-out fee rules and consume any zero-tax `feeFreeSurplusOf` drawdown.
+            (reclaimAmount, totalFeeAmount) = _settleCashOutFee({
+                projectId: projectId,
+                tokenToReclaim: tokenToReclaim,
+                reclaimAmount: reclaimAmount,
+                cashOutTaxRate: cashOutTaxRate,
+                beneficiaryIsFeeless: beneficiaryIsFeeless
+            });
 
             // Transfer the net reclaimed amount to the beneficiary.
             if (reclaimAmount != 0) {
@@ -2298,6 +2328,47 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
         });
     }
 
+    /// @notice Applies `_computeCashOutFee` during execution, consuming any zero-tax `feeFreeSurplusOf` drawdown and
+    /// returning the net beneficiary reclaim amount plus the exact withheld protocol fee.
+    /// @param projectId The ID of the project being cashed out from.
+    /// @param tokenToReclaim The terminal token being reclaimed.
+    /// @param reclaimAmount The gross amount of terminal tokens reclaimed before fees.
+    /// @param cashOutTaxRate The effective cash-out tax rate applied to the cash out.
+    /// @param beneficiaryIsFeeless Whether the cash-out beneficiary is feeless.
+    /// @return netReclaimAmount The net amount of terminal tokens to transfer to the beneficiary.
+    /// @return feeAmount The exact protocol fee withheld from `reclaimAmount`.
+    function _settleCashOutFee(
+        uint256 projectId,
+        address tokenToReclaim,
+        uint256 reclaimAmount,
+        uint256 cashOutTaxRate,
+        bool beneficiaryIsFeeless
+    )
+        internal
+        returns (uint256 netReclaimAmount, uint256 feeAmount)
+    {
+        uint256 feeFreeSurplusConsumed;
+        (, feeAmount, feeFreeSurplusConsumed) = _computeCashOutFee({
+            projectId: projectId,
+            tokenToReclaim: tokenToReclaim,
+            reclaimAmount: reclaimAmount,
+            cashOutTaxRate: cashOutTaxRate,
+            beneficiaryIsFeeless: beneficiaryIsFeeless
+        });
+
+        if (feeFreeSurplusConsumed != 0) {
+            // Bounded by `feeFreeSurplusOf[projectId][tokenToReclaim]` inside `_computeCashOutFee`.
+            unchecked {
+                feeFreeSurplusOf[projectId][tokenToReclaim] -= feeFreeSurplusConsumed;
+            }
+        }
+
+        // `feeAmount` is 2.5% of at most `reclaimAmount`.
+        unchecked {
+            netReclaimAmount = reclaimAmount - feeAmount;
+        }
+    }
+
     /// @notice Takes an already-withheld protocol fee into the platform's project (with
     /// `JBConstants.FEE_BENEFICIARY_PROJECT_ID`), holding it in the current unlock-day bucket when `shouldHoldFees` is
     /// true or settling it immediately otherwise.
@@ -2500,6 +2571,50 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
         return token == JBConstants.NATIVE_TOKEN ? address(this).balance : IERC20(token).balanceOf(address(this));
     }
 
+    /// @notice Computes the fee-eligible gross basis, protocol fee, and zero-tax `feeFreeSurplusOf` drawdown for a
+    /// cash out.
+    /// @dev Shared by `_cashOutTokensOf`, `previewCashOutFrom`, and `previewCashOutSettlementFrom` so preview and
+    /// execution apply identical fee and `feeFreeSurplusOf` rules.
+    /// @param projectId The ID of the project being cashed out from.
+    /// @param tokenToReclaim The terminal token being reclaimed.
+    /// @param reclaimAmount The gross amount of terminal tokens reclaimed before fees.
+    /// @param cashOutTaxRate The effective cash-out tax rate applied to the cash out.
+    /// @param beneficiaryIsFeeless Whether the cash-out beneficiary is feeless.
+    /// @return feeableAmount The portion of `reclaimAmount` subject to the protocol fee.
+    /// @return feeAmount The protocol fee deducted from `reclaimAmount`.
+    /// @return feeFreeSurplusConsumed The portion of `feeFreeSurplusOf[projectId][tokenToReclaim]` consumed when
+    /// `cashOutTaxRate == 0`.
+    function _computeCashOutFee(
+        uint256 projectId,
+        address tokenToReclaim,
+        uint256 reclaimAmount,
+        uint256 cashOutTaxRate,
+        bool beneficiaryIsFeeless
+    )
+        internal
+        view
+        returns (uint256 feeableAmount, uint256 feeAmount, uint256 feeFreeSurplusConsumed)
+    {
+        // Fees do not apply when nothing is reclaimed or the beneficiary is feeless.
+        if (reclaimAmount == 0 || beneficiaryIsFeeless) return (0, 0, 0);
+
+        if (cashOutTaxRate != 0) {
+            // Non-zero tax: the protocol fee applies to the full gross reclaim amount.
+            feeableAmount = reclaimAmount;
+        } else {
+            // Zero tax: the protocol fee applies only up to tracked fee-free surplus (round-trip prevention).
+            uint256 feeFreeSurplus = feeFreeSurplusOf[projectId][tokenToReclaim];
+            if (feeFreeSurplus != 0) {
+                feeableAmount = reclaimAmount < feeFreeSurplus ? reclaimAmount : feeFreeSurplus;
+                feeFreeSurplusConsumed = feeableAmount;
+            }
+        }
+
+        if (feeableAmount != 0) {
+            feeAmount = _feeAmountFrom(feeableAmount);
+        }
+    }
+
     /// @dev `ERC-2771` specifies the context as being a single address (20 bytes).
     function _contextSuffixLength() internal view override(ERC2771Context, Context) returns (uint256) {
         return super._contextSuffixLength();
@@ -2540,6 +2655,61 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
     /// @return The owner of the project.
     function _ownerOf(uint256 projectId) internal view returns (address) {
         return PROJECTS.ownerOf(projectId);
+    }
+
+    /// @notice Simulates a cash out and populates terminal-level protocol fee and net delivery outputs in
+    /// `JBCashOutSettlement`.
+    /// @param holder The address cashing out tokens.
+    /// @param projectId The ID of the project cashing out tokens.
+    /// @param cashOutCount The number of project tokens to cash out.
+    /// @param tokenToReclaim The token to reclaim from the project's surplus.
+    /// @param beneficiary The address that would receive the reclaimed tokens.
+    /// @param metadata Extra data to send to the data hook and cash out hooks.
+    /// @return ruleset The project's current ruleset.
+    /// @return settlement The complete burn, pricing, gross reclaim, protocol fee, and net delivery breakdown.
+    /// @return cashOutTaxRate The cash out tax rate that would be applied.
+    /// @return hookSpecifications Any cash out hook specifications from the data hook.
+    function _previewCashOutSettlementFrom(
+        address holder,
+        uint256 projectId,
+        uint256 cashOutCount,
+        address tokenToReclaim,
+        address payable beneficiary,
+        bytes calldata metadata
+    )
+        internal
+        view
+        returns (
+            JBRuleset memory ruleset,
+            JBCashOutSettlement memory settlement,
+            uint256 cashOutTaxRate,
+            JBCashOutHookSpecification[] memory hookSpecifications
+        )
+    {
+        bool feeless = _isFeeless({addr: beneficiary, projectId: projectId});
+        (ruleset, settlement, cashOutTaxRate, hookSpecifications) = STORE.previewCashOutSettlementFrom({
+            terminal: address(this),
+            holder: holder,
+            projectId: projectId,
+            cashOutCount: cashOutCount,
+            tokenToReclaim: tokenToReclaim,
+            beneficiaryIsFeeless: feeless,
+            metadata: metadata
+        });
+
+        (, uint256 feeAmount,) = _computeCashOutFee({
+            projectId: projectId,
+            tokenToReclaim: tokenToReclaim,
+            reclaimAmount: settlement.reclaimAmount,
+            cashOutTaxRate: cashOutTaxRate,
+            beneficiaryIsFeeless: feeless
+        });
+
+        settlement.feeAmount = feeAmount;
+        // `feeAmount` is 2.5% of at most `settlement.reclaimAmount`.
+        unchecked {
+            settlement.deliveredOutput = settlement.reclaimAmount - feeAmount;
+        }
     }
 
     /// @notice The primary terminal of a project for a token.

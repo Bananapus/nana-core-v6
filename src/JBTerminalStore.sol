@@ -20,6 +20,7 @@ import {JBAccountingContext} from "./structs/JBAccountingContext.sol";
 import {JBBeforePayRecordedContext} from "./structs/JBBeforePayRecordedContext.sol";
 import {JBBeforeCashOutRecordedContext} from "./structs/JBBeforeCashOutRecordedContext.sol";
 import {JBCashOutHookSpecification} from "./structs/JBCashOutHookSpecification.sol";
+import {JBCashOutSettlement} from "./structs/JBCashOutSettlement.sol";
 import {JBCurrencyAmount} from "./structs/JBCurrencyAmount.sol";
 import {JBPayHookSpecification} from "./structs/JBPayHookSpecification.sol";
 import {JBRuleset} from "./structs/JBRuleset.sol";
@@ -346,7 +347,8 @@ contract JBTerminalStore is IJBTerminalStore {
             JBCashOutHookSpecification[] memory hookSpecifications
         )
     {
-        (ruleset, reclaimAmount, cashOutTaxRate, hookSpecifications) = _computeCashOutFrom({
+        JBCashOutSettlement memory settlement;
+        (ruleset, settlement, cashOutTaxRate, hookSpecifications) = _computeCashOutFrom({
             terminal: msg.sender,
             holder: holder,
             projectId: projectId,
@@ -355,6 +357,8 @@ contract JBTerminalStore is IJBTerminalStore {
             beneficiaryIsFeeless: beneficiaryIsFeeless,
             metadata: metadata
         });
+
+        reclaimAmount = settlement.reclaimAmount;
 
         // Compute the total amount to subtract from the project's balance.
         uint256 balanceDiff = reclaimAmount;
@@ -870,7 +874,55 @@ contract JBTerminalStore is IJBTerminalStore {
             JBCashOutHookSpecification[] memory hookSpecifications
         )
     {
-        (ruleset, reclaimAmount, cashOutTaxRate, hookSpecifications) = _computeCashOutFrom({
+        JBCashOutSettlement memory settlement;
+        (ruleset, settlement, cashOutTaxRate, hookSpecifications) = _computeCashOutFrom({
+            terminal: terminal,
+            holder: holder,
+            projectId: projectId,
+            cashOutCount: cashOutCount,
+            tokenToReclaim: tokenToReclaim,
+            beneficiaryIsFeeless: beneficiaryIsFeeless,
+            metadata: metadata
+        });
+        reclaimAmount = settlement.reclaimAmount;
+    }
+
+    /// @notice Simulates a cash out without modifying state and returns the store-level settlement breakdown.
+    /// @dev Invokes data hooks if configured, but skips the balance sufficiency check (balance may change between
+    /// preview and execution). Terminal-level protocol fee fields (`feeAmount`, `deliveredOutput`) are finalized by
+    /// the calling terminal.
+    /// @param terminal The terminal to simulate the cash out from.
+    /// @param holder The address cashing out.
+    /// @param projectId The ID of the project to cash out from.
+    /// @param cashOutCount The number of project tokens to cash out.
+    /// @param tokenToReclaim The token to reclaim.
+    /// @param beneficiaryIsFeeless Whether the cash out's beneficiary is a feeless address.
+    /// @param metadata Extra data to pass along to the data hook.
+    /// @return ruleset The project's current ruleset.
+    /// @return settlement The settlement breakdown with `tokensToBurn`, `effectivePricingCount`, `effectiveSupply`,
+    /// and gross `reclaimAmount` populated.
+    /// @return cashOutTaxRate The cash out tax rate that would be applied.
+    /// @return hookSpecifications Any cash out hook specifications from the data hook.
+    function previewCashOutSettlementFrom(
+        address terminal,
+        address holder,
+        uint256 projectId,
+        uint256 cashOutCount,
+        address tokenToReclaim,
+        bool beneficiaryIsFeeless,
+        bytes calldata metadata
+    )
+        external
+        view
+        override
+        returns (
+            JBRuleset memory ruleset,
+            JBCashOutSettlement memory settlement,
+            uint256 cashOutTaxRate,
+            JBCashOutHookSpecification[] memory hookSpecifications
+        )
+    {
+        (ruleset, settlement, cashOutTaxRate, hookSpecifications) = _computeCashOutFrom({
             terminal: terminal,
             holder: holder,
             projectId: projectId,
@@ -986,7 +1038,8 @@ contract JBTerminalStore is IJBTerminalStore {
     /// @param ruleset The current ruleset (used to resolve the data hook address).
     /// @param context The fully-populated cash out context to forward to the data hook.
     /// @param surplus The locally available surplus (used as a cap — can't reclaim more than what's on-chain here).
-    /// @return reclaimAmount The amount of surplus tokens reclaimable after the bonding curve and cap.
+    /// @return settlement The store-level cash-out settlement breakdown populated with `tokensToBurn`,
+    /// `effectivePricingCount`, `effectiveSupply`, and gross `reclaimAmount`.
     /// @return cashOutTaxRate The cash out tax rate returned by the data hook.
     /// @return hookSpecifications The hook specifications returned by the data hook.
     function _cashOutWithDataHook(
@@ -996,7 +1049,11 @@ contract JBTerminalStore is IJBTerminalStore {
     )
         internal
         view
-        returns (uint256 reclaimAmount, uint256 cashOutTaxRate, JBCashOutHookSpecification[] memory hookSpecifications)
+        returns (
+            JBCashOutSettlement memory settlement,
+            uint256 cashOutTaxRate,
+            JBCashOutHookSpecification[] memory hookSpecifications
+        )
     {
         // Ask the data hook for the effective bonding curve parameters and any hook specifications.
         uint256 effectiveCashOutCount;
@@ -1016,6 +1073,7 @@ contract JBTerminalStore is IJBTerminalStore {
         }
 
         // Apply the bonding curve to calculate how much of the surplus is reclaimable.
+        uint256 reclaimAmount;
         if (surplus != 0) {
             reclaimAmount = JBCashOuts.cashOutFrom({
                 surplus: effectiveSurplusValue,
@@ -1027,6 +1085,15 @@ contract JBTerminalStore is IJBTerminalStore {
             // Cap at local surplus — can't reclaim more than what's locally available.
             if (reclaimAmount > surplus) reclaimAmount = surplus;
         }
+
+        settlement = JBCashOutSettlement({
+            tokensToBurn: context.cashOutCount,
+            effectivePricingCount: effectiveCashOutCount,
+            effectiveSupply: effectiveTotalSupply,
+            reclaimAmount: reclaimAmount,
+            feeAmount: 0,
+            deliveredOutput: reclaimAmount
+        });
     }
 
     /// @notice Computes cash out results without writing state.
@@ -1038,7 +1105,7 @@ contract JBTerminalStore is IJBTerminalStore {
     /// @param beneficiaryIsFeeless Whether the cash out's beneficiary is a feeless address.
     /// @param metadata Bytes to send to the data hook.
     /// @return ruleset The ruleset during the cash out.
-    /// @return reclaimAmount The amount of tokens reclaimed.
+    /// @return settlement The store-level cash-out settlement breakdown.
     /// @return cashOutTaxRate The cash out tax rate applied.
     /// @return hookSpecifications Cash out hook specifications from the data hook.
     function _computeCashOutFrom(
@@ -1054,7 +1121,7 @@ contract JBTerminalStore is IJBTerminalStore {
         view
         returns (
             JBRuleset memory ruleset,
-            uint256 reclaimAmount,
+            JBCashOutSettlement memory settlement,
             uint256 cashOutTaxRate,
             JBCashOutHookSpecification[] memory hookSpecifications
         )
@@ -1112,12 +1179,13 @@ contract JBTerminalStore is IJBTerminalStore {
             context.metadata = metadata;
 
             // Hook call + bonding curve in a helper to stay under the stack depth limit.
-            (reclaimAmount, cashOutTaxRate, hookSpecifications) =
+            (settlement, cashOutTaxRate, hookSpecifications) =
                 _cashOutWithDataHook({ruleset: ruleset, context: context, surplus: surplus});
         } else {
             cashOutTaxRate = ruleset.cashOutTaxRate();
 
             // Apply the bonding curve to calculate how much of the surplus is reclaimable.
+            uint256 reclaimAmount;
             if (surplus != 0) {
                 reclaimAmount = JBCashOuts.cashOutFrom({
                     surplus: surplus,
@@ -1126,6 +1194,15 @@ contract JBTerminalStore is IJBTerminalStore {
                     cashOutTaxRate: cashOutTaxRate
                 });
             }
+
+            settlement = JBCashOutSettlement({
+                tokensToBurn: cashOutCount,
+                effectivePricingCount: cashOutCount,
+                effectiveSupply: effectiveTotalSupply,
+                reclaimAmount: reclaimAmount,
+                feeAmount: 0,
+                deliveredOutput: reclaimAmount
+            });
         }
     }
 
