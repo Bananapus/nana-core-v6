@@ -47,8 +47,6 @@ import {JBTerminalConfig} from "./structs/JBTerminalConfig.sol";
 /// rulesets, mint or burn tokens, deploy an ERC-20, distribute reserved tokens, and manage permissions. The controller
 /// coordinates between the terminal (money), rulesets (rules), tokens (issuance), and splits (distribution).
 /// @dev Supports ERC-2771 meta-transactions. Implements `IJBMigratable` for controller-to-controller migration.
-/// An omnichain deployer address is trusted to launch and queue rulesets on behalf of any project for cross-chain
-/// coordination.
 contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigratable, IJBPayerTracker {
     // A library that parses packed ruleset metadata into a friendlier format.
     using JBRulesetMetadataResolver for JBRuleset;
@@ -133,21 +131,6 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
     /// @notice The contract that manages token minting and burning.
     IJBTokens public immutable override TOKENS;
 
-    /// @notice The address of the contract that manages omnichain ruleset ops.
-    /// @dev This is a deterministic CREATE2 deployment; bytecode verification at runtime would add gas cost for
-    /// marginal security benefit since the address is verified at deploy time.
-    /// @dev TRUST BOUNDARY: This hardcoded address can call `launchRulesetsFor` and `queueRulesetsOf` for ANY project,
-    /// bypassing normal `JBPermissions` checks. If this address is compromised or its implementation is malicious:
-    ///   - Projects WITH approval hooks are partially protected: the attacker can queue rulesets, but they must pass
-    ///     the project's approval hook before becoming active.
-    ///   - Projects WITHOUT approval hooks (duration == 0 or no approval hook set) are IMMEDIATELY affected: queued
-    ///     rulesets take effect as soon as the current ruleset expires (or immediately if duration == 0).
-    /// @dev The operator can also call `setTerminalsOf` during `launchRulesetsFor`, which could redirect a project's
-    /// payment routing. This is limited to the initial launch flow (reverts if rulesets already exist).
-    /// @dev Mitigation: verify the deployed bytecode at this address matches the expected `JBOmnichainDeployer`
-    /// contract from `nana-omnichain-deployers-v6` on every target chain before running deployment scripts.
-    address public immutable override OMNICHAIN_RULESET_OPERATOR;
-
     //*********************************************************************//
     // --------------------- public stored properties -------------------- //
     //*********************************************************************//
@@ -183,7 +166,6 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
     /// @param rulesets A contract storing and managing project rulesets.
     /// @param splits A contract that stores splits for each project.
     /// @param tokens A contract that manages token minting and burning.
-    /// @param omnichainRulesetOperator The address of the contract that manages omnichain ruleset ops.
     /// @param trustedForwarder The trusted forwarder for the ERC2771Context.
     constructor(
         IJBDirectory directory,
@@ -194,7 +176,6 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
         IJBRulesets rulesets,
         IJBSplits splits,
         IJBTokens tokens,
-        address omnichainRulesetOperator,
         address trustedForwarder
     )
         JBPermissioned(permissions)
@@ -207,7 +188,6 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
         RULESETS = rulesets;
         SPLITS = splits;
         TOKENS = tokens;
-        OMNICHAIN_RULESET_OPERATOR = omnichainRulesetOperator;
     }
 
     //*********************************************************************//
@@ -513,29 +493,17 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
             });
         }
 
-        // Keep a reference to the sender.
-        address sender = _msgSender();
-
         // Enforce permissions.
-        bool isOmnichainOperator = sender == OMNICHAIN_RULESET_OPERATOR;
-        _requirePermissionAllowingOverrideFrom({
-            account: _ownerOf(projectId),
-            projectId: projectId,
-            permissionId: JBPermissionIds.LAUNCH_RULESETS,
-            alsoGrantAccessIf: isOmnichainOperator
+        address projectOwner = _ownerOf(projectId);
+        _requirePermissionFrom({
+            account: projectOwner, projectId: projectId, permissionId: JBPermissionIds.LAUNCH_RULESETS
         });
-        _requirePermissionAllowingOverrideFrom({
-            account: _ownerOf(projectId),
-            projectId: projectId,
-            permissionId: JBPermissionIds.SET_TERMINALS,
-            alsoGrantAccessIf: isOmnichainOperator
+        _requirePermissionFrom({
+            account: projectOwner, projectId: projectId, permissionId: JBPermissionIds.SET_TERMINALS
         });
         if (bytes(projectUri).length > 0) {
-            _requirePermissionAllowingOverrideFrom({
-                account: _ownerOf(projectId),
-                projectId: projectId,
-                permissionId: JBPermissionIds.SET_PROJECT_URI,
-                alsoGrantAccessIf: isOmnichainOperator
+            _requirePermissionFrom({
+                account: projectOwner, projectId: projectId, permissionId: JBPermissionIds.SET_PROJECT_URI
             });
         }
 
@@ -689,11 +657,8 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
         }
 
         // Enforce permissions.
-        _requirePermissionAllowingOverrideFrom({
-            account: _ownerOf(projectId),
-            projectId: projectId,
-            permissionId: JBPermissionIds.QUEUE_RULESETS,
-            alsoGrantAccessIf: _msgSender() == OMNICHAIN_RULESET_OPERATOR
+        _requirePermissionFrom({
+            account: _ownerOf(projectId), projectId: projectId, permissionId: JBPermissionIds.QUEUE_RULESETS
         });
 
         // Queue the rulesets.
