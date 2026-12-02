@@ -10,16 +10,14 @@ import {IJBRulesetApprovalHook} from "./interfaces/IJBRulesetApprovalHook.sol";
 import {IJBRulesets} from "./interfaces/IJBRulesets.sol";
 import {JBConstants} from "./libraries/JBConstants.sol";
 import {JBRuleset} from "./structs/JBRuleset.sol";
-import {JBRulesetWeightCache} from "./structs/JBRulesetWeightCache.sol";
 
 /// @notice Stores and manages the economic rules for every Juicebox project. A "ruleset" defines how a project behaves
 /// for a period of time: its token issuance weight, cash-out tax rate, payout limits, reserved rate, and more.
 /// Projects queue future rulesets to schedule changes; once a ruleset's duration expires, the next approved ruleset
 /// takes effect automatically.
 /// @dev Rulesets form a linked list via `basedOnId`. Each ruleset ID is the unix timestamp when it was first stored.
-/// Weight decays across cycles using `weightCutPercent` — if many cycles elapse, the decay is computed iteratively
-/// (capped at 20,000 iterations; use `updateRulesetWeightCache` for longer gaps). Approval hooks can gate whether a
-/// queued ruleset actually takes effect.
+/// Weight decays across cycles using `weightCutPercent` via O(log n) fixed-point binary exponentiation in
+/// `deriveWeightFrom`. Approval hooks can gate whether a queued ruleset actually takes effect.
 contract JBRulesets is JBControlled, IJBRulesets {
     //*********************************************************************//
     // --------------------------- custom errors ------------------------- //
@@ -41,16 +39,14 @@ contract JBRulesets is JBControlled, IJBRulesets {
     /// @notice Thrown when the weight cut percent exceeds 100%.
     error JBRulesets_InvalidWeightCutPercent(uint256 percent);
 
-    /// @notice Thrown when too many weight-cut iterations remain and the weight cache must be populated first.
-    error JBRulesets_WeightCacheRequired(uint256 projectId);
-
     //*********************************************************************//
     // ------------------------- internal constants ----------------------- //
     //*********************************************************************//
 
-    /// @notice The maximum number of weight cut iterations allowed per call.
-    /// If more cycles are needed, callers must populate the cache via updateRulesetWeightCache() first.
-    uint256 internal constant _WEIGHT_CUT_MULTIPLE_CACHE_LOOKUP_THRESHOLD = 20_000;
+    /// @notice The fixed-point scale (2^255) used for binary exponentiation in weight decay calculations.
+    /// @dev Chosen as the largest power of two strictly below 2^256 so that intermediate `mulDiv` products stay within
+    /// 512 bits with ~143 guard bits beyond `uint112` weights.
+    uint256 internal constant _WEIGHT_SCALE = 1 << 255;
 
     //*********************************************************************//
     // --------------------- public stored properties -------------------- //
@@ -81,11 +77,6 @@ contract JBRulesets is JBControlled, IJBRulesets {
     /// @custom:param projectId The ID of the project to get the user-defined properties of.
     /// @custom:param rulesetId The ID of the ruleset to get the user-defined properties of.
     mapping(uint256 projectId => mapping(uint256 rulesetId => uint256)) internal _packedUserPropertiesOf;
-
-    /// @notice Cached weight values to derive rulesets from.
-    /// @custom:param projectId The ID of the project to which the cache applies.
-    /// @custom:param rulesetId The ID of the ruleset to which the cache applies.
-    mapping(uint256 projectId => mapping(uint256 rulesetId => JBRulesetWeightCache)) internal _weightCacheOf;
 
     //*********************************************************************//
     // -------------------------- constructor ---------------------------- //
@@ -216,63 +207,6 @@ contract JBRulesets is JBControlled, IJBRulesets {
 
         // Return the struct for the new ruleset's ID, with metadata.
         return _getStructFor({projectId: projectId, rulesetId: rulesetId, withMetadata: true});
-    }
-
-    /// @notice Cache the value of the ruleset weight for a specific ruleset.
-    /// @dev The caller should pass the ruleset ID that `currentOf()` actually uses. When a queued ruleset is rejected
-    /// by an approval hook, `currentOf()` falls back to the base ruleset, not the rejected latest.
-    /// @param projectId The ID of the project having its ruleset weight cached.
-    /// @param rulesetId The ID of the ruleset to update the cache for.
-    function updateRulesetWeightCache(uint256 projectId, uint256 rulesetId) external override {
-        // Get the target ruleset.
-        JBRuleset memory targetRuleset =
-            _getStructFor({projectId: projectId, rulesetId: rulesetId, withMetadata: false});
-
-        // Nothing to cache if the target ruleset doesn't have a duration or a weight cut percent.
-        if (targetRuleset.duration == 0 || targetRuleset.weightCutPercent == 0) return;
-
-        // Get a reference to the current cache.
-        JBRulesetWeightCache storage cache = _weightCacheOf[projectId][targetRuleset.id];
-
-        // Determine the largest start timestamp the cache can be filled to.
-        // Cap the advance to the cache lookup threshold per call to stay within the iteration limit in
-        // deriveWeightFrom.
-        // Multiple calls are needed to advance the cache for large cycle gaps.
-        uint256 maxStart = targetRuleset.start + (cache.weightCutMultiple + _WEIGHT_CUT_MULTIPLE_CACHE_LOOKUP_THRESHOLD)
-            * targetRuleset.duration;
-
-        // Determine the start timestamp to derive a weight from for the cache.
-        // forge-lint: disable-next-line(block-timestamp)
-        uint256 start = block.timestamp < maxStart ? block.timestamp : maxStart;
-
-        // The difference between the start of the latest queued ruleset and the start of the ruleset we're caching the
-        // weight of.
-        uint256 startDistance = start - targetRuleset.start;
-
-        // Calculate the weight cut multiple.
-        uint168 weightCutMultiple;
-        unchecked {
-            // forge-lint: disable-next-line(unsafe-typecast)
-            weightCutMultiple = uint168(startDistance / targetRuleset.duration);
-        }
-
-        // Store the new values.
-        cache.weight = uint112(
-            deriveWeightFrom({
-                projectId: projectId,
-                baseRulesetStart: targetRuleset.start,
-                baseRulesetDuration: targetRuleset.duration,
-                baseRulesetWeight: targetRuleset.weight,
-                baseRulesetWeightCutPercent: targetRuleset.weightCutPercent,
-                baseRulesetCacheId: targetRuleset.id,
-                start: start
-            })
-        );
-        cache.weightCutMultiple = weightCutMultiple;
-
-        emit WeightCacheUpdated({
-            projectId: projectId, weight: cache.weight, weightCutMultiple: weightCutMultiple, caller: msg.sender
-        });
     }
 
     //*********************************************************************//
@@ -425,7 +359,7 @@ contract JBRulesets is JBControlled, IJBRulesets {
         if (ruleset.duration == 0) return ruleset;
 
         // Return a simulation of the current ruleset.
-        return _simulateCycledRulesetBasedOn({projectId: projectId, baseRuleset: ruleset, allowMidRuleset: true});
+        return _simulateCycledRulesetBasedOn({baseRuleset: ruleset, allowMidRuleset: true});
     }
 
     /// @notice Get the ruleset struct for a given `rulesetId` and `projectId`.
@@ -524,7 +458,7 @@ contract JBRulesets is JBControlled, IJBRulesets {
         // Check to see if this ruleset's approval hook hasn't failed.
         // If so, return a ruleset based on it.
         if (approvalStatus == JBApprovalStatus.Approved || approvalStatus == JBApprovalStatus.Empty) {
-            return _simulateCycledRulesetBasedOn({projectId: projectId, baseRuleset: ruleset, allowMidRuleset: false});
+            return _simulateCycledRulesetBasedOn({baseRuleset: ruleset, allowMidRuleset: false});
         }
 
         // Get the ruleset of its base ruleset, which carries the last approved configuration. Metadata is needed by
@@ -535,7 +469,7 @@ contract JBRulesets is JBControlled, IJBRulesets {
         if (ruleset.duration == 0) return _getStructFor({projectId: 0, rulesetId: 0, withMetadata: false});
 
         // Return a simulated cycled ruleset.
-        return _simulateCycledRulesetBasedOn({projectId: projectId, baseRuleset: ruleset, allowMidRuleset: false});
+        return _simulateCycledRulesetBasedOn({baseRuleset: ruleset, allowMidRuleset: false});
     }
 
     //*********************************************************************//
@@ -610,28 +544,30 @@ contract JBRulesets is JBControlled, IJBRulesets {
     }
 
     /// @notice The accumulated weight change since the specified ruleset.
-    /// @param projectId The ID of the project to which the ruleset weights apply.
+    /// @dev Computes `baseRulesetWeight * ((MAX - weightCutPercent) / MAX) ^ weightCutMultiple` in O(log n) time using
+    /// fixed-point binary exponentiation scaled by `_WEIGHT_SCALE` (2^255).
     /// @param baseRulesetStart The start time of the base ruleset.
     /// @param baseRulesetDuration The duration of the base ruleset.
     /// @param baseRulesetWeight The weight of the base ruleset.
     /// @param baseRulesetWeightCutPercent The weight cut percent of the base ruleset, out of
     /// `JBConstants.MAX_WEIGHT_CUT_PERCENT`.
-    /// @param baseRulesetCacheId The ID of the ruleset to base the calculation on (the previous ruleset).
     /// @param start The start time of the ruleset to derive a weight for.
-    /// @return weight The derived weight, as a fixed point number with 18 decimals.
+    /// @return The derived weight, as a fixed point number with 18 decimals.
     function deriveWeightFrom(
-        uint256 projectId,
         uint256 baseRulesetStart,
         uint256 baseRulesetDuration,
         uint256 baseRulesetWeight,
         uint256 baseRulesetWeightCutPercent,
-        uint256 baseRulesetCacheId,
         uint256 start
     )
         public
-        view
-        returns (uint256 weight)
+        pure
+        override
+        returns (uint256)
     {
+        // If the base weight or cut percent is 0, the weight doesn't change.
+        if (baseRulesetWeight == 0 || baseRulesetWeightCutPercent == 0) return baseRulesetWeight;
+
         // A subsequent ruleset to one with a duration of 0 should have the next possible weight.
         if (baseRulesetDuration == 0) {
             return mulDiv({
@@ -641,57 +577,51 @@ contract JBRulesets is JBControlled, IJBRulesets {
             });
         }
 
-        // The weight should be based off the base ruleset's weight.
-        weight = baseRulesetWeight;
-
-        // If the weight cut percent is 0, the weight doesn't change.
-        if (baseRulesetWeightCutPercent == 0) return weight;
-
         // The difference between the start of the base ruleset and the proposed start.
         uint256 startDistance = start - baseRulesetStart;
 
-        // Apply the base ruleset's weight cut percent for each ruleset that has passed.
+        // Calculate the number of full durations that have elapsed.
         uint256 weightCutMultiple;
         unchecked {
-            weightCutMultiple = startDistance / baseRulesetDuration; // Non-null duration is excluded above
+            // Non-zero duration is guaranteed by the guard above.
+            weightCutMultiple = startDistance / baseRulesetDuration;
         }
 
-        // Check the cache if needed.
-        if (baseRulesetCacheId > 0 && weightCutMultiple > _WEIGHT_CUT_MULTIPLE_CACHE_LOOKUP_THRESHOLD) {
-            // Get a cached weight for the rulesetId.
-            JBRulesetWeightCache memory cache = _weightCacheOf[projectId][baseRulesetCacheId];
+        // If no full cycle has elapsed, the weight doesn't change.
+        if (weightCutMultiple == 0) return baseRulesetWeight;
 
-            // If a cached value is available, use it.
-            if (cache.weightCutMultiple > 0) {
-                // Set the starting weight to be the cached value.
-                weight = cache.weight;
+        // A 100% weight cut reduces weight to 0 after at least one cycle.
+        if (baseRulesetWeightCutPercent == JBConstants.MAX_WEIGHT_CUT_PERCENT) return 0;
 
-                // Set the weight cut multiple to be the difference between the cached value and the total weight cut
-                // multiple that should be applied.
-                weightCutMultiple -= cache.weightCutMultiple;
+        // Scale the per-cycle retention ratio `(MAX - cut) / MAX` to 2^255 fixed point.
+        uint256 base = mulDiv({
+            x: JBConstants.MAX_WEIGHT_CUT_PERCENT - baseRulesetWeightCutPercent,
+            y: _WEIGHT_SCALE,
+            denominator: JBConstants.MAX_WEIGHT_CUT_PERCENT
+        });
+
+        // Accumulate `base ^ weightCutMultiple` via binary exponentiation.
+        uint256 factor = _WEIGHT_SCALE;
+        while (weightCutMultiple != 0) {
+            // Multiply the current power of `base` into `factor` when the lowest exponent bit is set.
+            if ((weightCutMultiple & 1) != 0) {
+                factor = mulDiv({x: factor, y: base, denominator: _WEIGHT_SCALE});
+                // Short-circuit once precision decays to 0.
+                if (factor == 0) return 0;
+            }
+
+            weightCutMultiple >>= 1;
+
+            // Square `base` for the next bit position only if more bits remain.
+            if (weightCutMultiple != 0) {
+                base = mulDiv({x: base, y: base, denominator: _WEIGHT_SCALE});
+                // Short-circuit once the squared base decays to 0 (higher bits will multiply `factor` to 0).
+                if (base == 0) return 0;
             }
         }
 
-        // If too many iterations remain after cache lookup, require the cache to be populated first.
-        // This prevents gas exhaustion for short-duration rulesets with large cycle counts.
-        if (weightCutMultiple > _WEIGHT_CUT_MULTIPLE_CACHE_LOOKUP_THRESHOLD) {
-            revert JBRulesets_WeightCacheRequired({projectId: projectId});
-        }
-
-        // Cache the cut factor and max percent to avoid recomputing each iteration.
-        uint256 cutFactor = JBConstants.MAX_WEIGHT_CUT_PERCENT - baseRulesetWeightCutPercent;
-        uint256 maxPercent = JBConstants.MAX_WEIGHT_CUT_PERCENT;
-
-        for (uint256 i; i < weightCutMultiple;) {
-            // Base the new weight on the specified ruleset's weight.
-            weight = mulDiv({x: weight, y: cutFactor, denominator: maxPercent});
-
-            // The calculation doesn't need to continue if the weight is 0.
-            if (weight == 0) break;
-            unchecked {
-                ++i;
-            }
-        }
+        // Apply the accumulated decay factor to the base weight.
+        return mulDiv({x: baseRulesetWeight, y: factor, denominator: _WEIGHT_SCALE});
     }
 
     //*********************************************************************//
@@ -823,12 +753,10 @@ contract JBRulesets is JBControlled, IJBRulesets {
             // ruleset.
             weight = weight == 1
                 ? deriveWeightFrom({
-                    projectId: projectId,
                     baseRulesetStart: baseRuleset.start,
                     baseRulesetDuration: baseRuleset.duration,
                     baseRulesetWeight: baseRuleset.weight,
                     baseRulesetWeightCutPercent: baseRuleset.weightCutPercent,
-                    baseRulesetCacheId: baseRuleset.id,
                     start: start
                 })
                 : weight;
@@ -1019,13 +947,11 @@ contract JBRulesets is JBControlled, IJBRulesets {
     /// doesn't queue a new ruleset).
     /// @dev Returns an empty ruleset if a ruleset can't be simulated based on the provided one.
     /// @dev Assumes a simulated ruleset will never be based on a ruleset with a duration of 0.
-    /// @param projectId The ID of the project of the ruleset.
     /// @param baseRuleset The ruleset that the simulated ruleset should be based on.
     /// @param allowMidRuleset A flag indicating if the simulated ruleset is allowed to already be mid ruleset.
     /// @return A simulated ruleset struct: the next ruleset by default. This will be overwritten if a new ruleset is
     /// queued for the project.
     function _simulateCycledRulesetBasedOn(
-        uint256 projectId,
         JBRuleset memory baseRuleset,
         bool allowMidRuleset
     )
@@ -1066,12 +992,10 @@ contract JBRulesets is JBControlled, IJBRulesets {
             duration: baseRuleset.duration,
             weight: uint112(
                 deriveWeightFrom({
-                    projectId: projectId,
                     baseRulesetStart: baseRuleset.start,
                     baseRulesetDuration: baseRuleset.duration,
                     baseRulesetWeight: baseRuleset.weight,
                     baseRulesetWeightCutPercent: baseRuleset.weightCutPercent,
-                    baseRulesetCacheId: baseRuleset.id,
                     start: start
                 })
             ),
