@@ -2,7 +2,8 @@
 pragma solidity 0.8.28;
 
 import {JBPermissionIds} from "@bananapus/permission-ids-v6/src/JBPermissionIds.sol";
-import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {ERC2771Context} from "@openzeppelin/contracts/metatx/ERC2771Context.sol";
+import {Context} from "@openzeppelin/contracts/utils/Context.sol";
 import {IERC165} from "@openzeppelin/contracts/utils/introspection/IERC165.sol";
 
 import {JBPermissioned} from "./abstract/JBPermissioned.sol";
@@ -16,9 +17,11 @@ import {IJBTerminal} from "./interfaces/IJBTerminal.sol";
 /// @notice The routing table for the protocol. Every project registers which terminals accept its payments and which
 /// controller manages its rulesets and tokens. Frontends and other contracts use the directory to discover where to
 /// send funds for a given project and token.
+/// @dev Supports ERC-2771 meta-transactions for project owner and operator actions while preserving raw `msg.sender`
+/// for creator and controller privilege checks.
 /// @dev Also manages controller migration — when a project upgrades its controller, the directory orchestrates the
 /// handoff including `beforeReceiveMigrationFrom`, `migrate`, and `afterReceiveMigrationFrom` lifecycle hooks.
-contract JBDirectory is JBPermissioned, Ownable, IJBDirectory {
+contract JBDirectory is JBPermissioned, ERC2771Context, IJBDirectory {
     //*********************************************************************//
     // --------------------------- custom errors ------------------------- //
     //*********************************************************************//
@@ -28,6 +31,10 @@ contract JBDirectory is JBPermissioned, Ownable, IJBDirectory {
 
     /// @notice Thrown when the project ID is greater than the number of existing projects.
     error JBDirectory_InvalidProjectIdInDirectory(uint256 projectId, uint256 limit);
+
+    /// @notice Thrown when removing an existing terminal is attempted while the project's current controller does not
+    /// allow terminal migration.
+    error JBDirectory_RemoveTerminalsNotAllowed(uint256 projectId);
 
     /// @notice Thrown when the project's current controller does not allow setting a new controller.
     error JBDirectory_SetControllerNotAllowed(uint256 projectId);
@@ -53,11 +60,6 @@ contract JBDirectory is JBPermissioned, Ownable, IJBDirectory {
     /// @custom:param projectId The ID of the project to get the controller of.
     mapping(uint256 projectId => IERC165) public override controllerOf;
 
-    /// @notice Whether the specified address is allowed to set a project's first controller on their behalf.
-    /// @dev These addresses/contracts have been vetted by this contract's owner.
-    /// @custom:param addr The address to check.
-    mapping(address addr => bool) public override isAllowedToSetFirstController;
-
     //*********************************************************************//
     // --------------------- internal stored properties ------------------ //
     //*********************************************************************//
@@ -77,14 +79,14 @@ contract JBDirectory is JBPermissioned, Ownable, IJBDirectory {
 
     /// @param permissions A contract storing permissions.
     /// @param projects A contract which mints ERC-721s that represent project ownership and transfers.
-    /// @param owner The address that will own the contract.
+    /// @param trustedForwarder The trusted forwarder for the ERC2771Context.
     constructor(
         IJBPermissions permissions,
         IJBProjects projects,
-        address owner
+        address trustedForwarder
     )
         JBPermissioned(permissions)
-        Ownable(owner)
+        ERC2771Context(trustedForwarder)
     {
         PROJECTS = projects;
     }
@@ -98,23 +100,27 @@ contract JBDirectory is JBPermissioned, Ownable, IJBDirectory {
     /// (`beforeReceiveMigrationFrom` → `migrate` → state update → `afterReceiveMigrationFrom`).
     /// @dev Can only be called if:
     /// - The ruleset metadata enables `allowSetController`, and the caller owns the project or has `SET_CONTROLLER`.
-    /// - OR the caller `isAllowedToSetFirstController` and the project has no controller yet.
+    /// - OR the direct caller (`msg.sender`) is the project's creator (`PROJECTS.creatorOf(projectId)`) and the project
+    /// has no controller yet.
     /// @param projectId The ID of the project to set the controller for.
     /// @param controller The address of the controller to set.
     function setControllerOf(uint256 projectId, IERC165 controller) external override {
         // Keep a reference to the current controller.
         IERC165 currentController = controllerOf[projectId];
 
-        // Enforce permissions.
+        // Enforce permissions. Use raw `msg.sender` for the creator override so a forwarder cannot spoof a contract
+        // creator when setting the first controller.
         _requirePermissionAllowingOverrideFrom({
             account: PROJECTS.ownerOf(projectId),
             projectId: projectId,
             permissionId: JBPermissionIds.SET_CONTROLLER,
-            alsoGrantAccessIf: (isAllowedToSetFirstController[msg.sender] && address(currentController) == address(0))
+            alsoGrantAccessIf: msg.sender == PROJECTS.creatorOf(projectId) && address(currentController) == address(0)
         });
 
         // The project must exist.
-        if (projectId > PROJECTS.count()) revert JBDirectory_InvalidProjectIdInDirectory(projectId, PROJECTS.count());
+        if (projectId > PROJECTS.count()) {
+            revert JBDirectory_InvalidProjectIdInDirectory({projectId: projectId, limit: PROJECTS.count()});
+        }
 
         // Get a reference to a flag indicating whether the project is allowed to set its controller.
         // Setting the controller is allowed if the project doesn't have a controller,
@@ -148,27 +154,13 @@ contract JBDirectory is JBPermissioned, Ownable, IJBDirectory {
         // Set the new controller after migration completes.
         controllerOf[projectId] = controller;
 
-        emit SetController({projectId: projectId, controller: controller, caller: msg.sender});
+        emit SetController({projectId: projectId, controller: controller, caller: _msgSender()});
 
         // Notify the new controller that migration is complete and it is now the active controller.
         if (address(currentController) != address(0) && controller.supportsInterface(type(IJBMigratable).interfaceId)) {
             IJBMigratable(address(controller))
                 .afterReceiveMigrationFrom({from: currentController, projectId: projectId});
         }
-    }
-
-    /// @notice Allow or disallow an address to set the first controller for new projects. Typically used to whitelist
-    /// deployer contracts (like `JBController`) that set a controller during `launchProjectFor`.
-    /// @dev Only this contract's owner can call this function. These addresses are vetted controllers and project
-    /// launchers. A project owner can always set their own controller — this list only governs *first* controller
-    /// assignment by third parties.
-    /// @param addr The address to allow or disallow.
-    /// @param flag Whether the address is allowed to set first controllers. `true` to allow, `false` to revoke.
-    function setIsAllowedToSetFirstController(address addr, bool flag) external override onlyOwner {
-        // Set the flag in the allowlist.
-        isAllowedToSetFirstController[addr] = flag;
-
-        emit SetIsAllowedToSetFirstController({addr: addr, isAllowed: flag, caller: msg.sender});
     }
 
     /// @notice Designate which terminal should receive payments by default when someone pays a project in a specific
@@ -206,20 +198,22 @@ contract JBDirectory is JBPermissioned, Ownable, IJBDirectory {
         // Store the terminal as the project's primary terminal for the token.
         _primaryTerminalOf[projectId][token] = terminal;
 
-        emit SetPrimaryTerminal({projectId: projectId, token: token, terminal: terminal, caller: msg.sender});
+        emit SetPrimaryTerminal({projectId: projectId, token: token, terminal: terminal, caller: _msgSender()});
     }
 
     /// @notice Replace a project's entire terminal list. Terminals are the contracts that accept payments and process
     /// cash outs for a project. This overwrites the existing list.
     /// @dev Can only be called by the project's owner, an address with `SET_TERMINALS` permission, or the project's
-    /// controller. Unless the caller is the controller, the ruleset must have `allowSetTerminals` enabled.
+    /// controller. Unless the direct caller (`msg.sender`) is the controller, the ruleset must have `allowSetTerminals`
+    /// enabled, and removing any currently registered terminal additionally requires `allowTerminalMigration`.
     /// @param projectId The ID of the project to set terminals for.
     /// @param terminals An array of terminal addresses to set for the project.
     function setTerminalsOf(uint256 projectId, IJBTerminal[] calldata terminals) external override {
         // Cache the controller to avoid redundant storage reads.
         IERC165 controller = controllerOf[projectId];
 
-        // Enforce permissions.
+        // Enforce permissions. Use raw `msg.sender` for the controller override so a forwarder cannot spoof the
+        // controller.
         _requirePermissionAllowingOverrideFrom({
             account: PROJECTS.ownerOf(projectId),
             projectId: projectId,
@@ -227,13 +221,25 @@ contract JBDirectory is JBPermissioned, Ownable, IJBDirectory {
             alsoGrantAccessIf: msg.sender == address(controller)
         });
 
-        // Get a reference to the flag indicating whether the project is allowed to set its terminals.
-        bool allowSetTerminals = !controller.supportsInterface(type(IJBDirectoryAccessControl).interfaceId)
-            || IJBDirectoryAccessControl(address(controller)).setTerminalsAllowed(projectId);
+        // If the caller is not the project's controller, enforce the controller's terminal access rules.
+        if (msg.sender != address(controller)) {
+            // Check whether the controller enforces directory access control.
+            bool hasAccessControl = controller.supportsInterface(type(IJBDirectoryAccessControl).interfaceId);
 
-        // If the caller is not the project's controller, the project's ruleset must allow setting terminals.
-        if (msg.sender != address(controller) && !allowSetTerminals) {
-            revert JBDirectory_SetTerminalsNotAllowed({projectId: projectId});
+            // The project's ruleset must allow setting terminals.
+            if (hasAccessControl && !IJBDirectoryAccessControl(address(controller)).setTerminalsAllowed(projectId)) {
+                revert JBDirectory_SetTerminalsNotAllowed({projectId: projectId});
+            }
+
+            // Removing an existing terminal can hide its surplus from cash-out accounting, so require terminal
+            // migration permission whenever any currently registered terminal is omitted from the new list.
+            if (
+                hasAccessControl
+                    && _isRemovingTerminal({currentTerminals: _terminalsOf[projectId], newTerminals: terminals})
+                    && !IJBDirectoryAccessControl(address(controller)).terminalMigrationAllowed(projectId)
+            ) {
+                revert JBDirectory_RemoveTerminalsNotAllowed({projectId: projectId});
+            }
         }
 
         // Set the stored terminals for the project.
@@ -253,7 +259,7 @@ contract JBDirectory is JBPermissioned, Ownable, IJBDirectory {
                 }
             }
         }
-        emit SetTerminals({projectId: projectId, terminals: terminals, caller: msg.sender});
+        emit SetTerminals({projectId: projectId, terminals: terminals, caller: _msgSender()});
     }
 
     //*********************************************************************//
@@ -364,6 +370,69 @@ contract JBDirectory is JBPermissioned, Ownable, IJBDirectory {
         // Add the new terminal.
         _terminalsOf[projectId].push(terminal);
 
-        emit AddTerminal({projectId: projectId, terminal: terminal, caller: msg.sender});
+        emit AddTerminal({projectId: projectId, terminal: terminal, caller: _msgSender()});
+    }
+
+    //*********************************************************************//
+    // -------------------------- internal views ------------------------- //
+    //*********************************************************************//
+
+    /// @dev `ERC-2771` specifies the context as being a single address (20 bytes).
+    function _contextSuffixLength() internal view override(ERC2771Context, Context) returns (uint256) {
+        return super._contextSuffixLength();
+    }
+
+    /// @notice Checks whether replacing `currentTerminals` with `newTerminals` removes any existing terminal.
+    /// @param currentTerminals The project's currently registered terminals.
+    /// @param newTerminals The replacement terminals list.
+    /// @return True if at least one terminal in `currentTerminals` is absent from `newTerminals`.
+    function _isRemovingTerminal(
+        IJBTerminal[] storage currentTerminals,
+        IJBTerminal[] calldata newTerminals
+    )
+        internal
+        view
+        returns (bool)
+    {
+        // Keep references to both array lengths to avoid repeated length reads.
+        uint256 numberOfCurrentTerminals = currentTerminals.length;
+        uint256 numberOfNewTerminals = newTerminals.length;
+
+        // Verify every currently registered terminal still appears in the replacement list.
+        for (uint256 i; i < numberOfCurrentTerminals;) {
+            IJBTerminal currentTerminal = currentTerminals[i];
+            bool found;
+
+            for (uint256 j; j < numberOfNewTerminals;) {
+                if (newTerminals[j] == currentTerminal) {
+                    found = true;
+                    break;
+                }
+                unchecked {
+                    ++j;
+                }
+            }
+
+            // If any currently registered terminal is missing from the replacement list, a terminal is being removed.
+            if (!found) return true;
+
+            unchecked {
+                ++i;
+            }
+        }
+
+        return false;
+    }
+
+    /// @notice The calldata. Preferred to use over `msg.data`.
+    /// @return calldata The `msg.data` of this call.
+    function _msgData() internal view override(ERC2771Context, Context) returns (bytes calldata) {
+        return ERC2771Context._msgData();
+    }
+
+    /// @notice The message's sender. Preferred to use over `msg.sender`.
+    /// @return sender The address which sent this call.
+    function _msgSender() internal view override(ERC2771Context, Context) returns (address sender) {
+        return ERC2771Context._msgSender();
     }
 }

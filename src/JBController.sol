@@ -952,6 +952,13 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
         return _currentRulesetOf(projectId).expandMetadata().allowSetTerminals;
     }
 
+    /// @notice Whether the project's current ruleset allows migrating or removing terminals.
+    /// @param projectId The ID of the project to check.
+    /// @return A `bool` which is true if the project allows terminal migration.
+    function terminalMigrationAllowed(uint256 projectId) external view override returns (bool) {
+        return _currentRulesetOf(projectId).allowTerminalMigration();
+    }
+
     /// @notice Returns the project's total token supply including tokens that have been reserved but not yet minted.
     /// @param projectId The ID of the project to get the total token supply of.
     /// @return The total supply of the project's token, including pending reserved tokens.

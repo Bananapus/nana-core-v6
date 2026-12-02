@@ -220,24 +220,18 @@ contract DeployPeriphery is Script, Sphinx {
             new JBDeadline7Days{salt: _DEADLINES_SALT}();
         }
 
-        core.directory
-            .setIsAllowedToSetFirstController({
-                addr: address(
-                    new JBController{salt: keccak256(abi.encode(_CORE_DEPLOYMENT_NONCE))}({
-                        directory: core.directory,
-                        fundAccessLimits: core.fundAccess,
-                        prices: core.prices,
-                        permissions: core.permissions,
-                        projects: core.projects,
-                        rulesets: core.rulesets,
-                        splits: core.splits,
-                        tokens: core.tokens,
-                        omnichainRulesetOperator: _OMNICHAIN_RULESET_OPERATOR,
-                        trustedForwarder: trustedForwarder
-                    })
-                ),
-                flag: true
-            });
+        new JBController{salt: keccak256(abi.encode(_CORE_DEPLOYMENT_NONCE))}({
+            directory: core.directory,
+            fundAccessLimits: core.fundAccess,
+            prices: core.prices,
+            permissions: core.permissions,
+            projects: core.projects,
+            rulesets: core.rulesets,
+            splits: core.splits,
+            tokens: core.tokens,
+            omnichainRulesetOperator: _OMNICHAIN_RULESET_OPERATOR,
+            trustedForwarder: trustedForwarder
+        });
     }
 
     // forge-lint: disable-next-line(mixed-case-function, mixed-case-variable)

@@ -22,12 +22,6 @@ interface IJBDirectory {
     /// @param caller The address that set the controller.
     event SetController(uint256 indexed projectId, IERC165 indexed controller, address caller);
 
-    /// @notice An address's permission to set a project's first controller was updated.
-    /// @param addr The address whose permission was updated.
-    /// @param isAllowed Whether the address is allowed to set a project's first controller.
-    /// @param caller The address that updated the permission.
-    event SetIsAllowedToSetFirstController(address indexed addr, bool indexed isAllowed, address caller);
-
     /// @notice A project's primary terminal for a token was set.
     /// @param projectId The ID of the project whose primary terminal was set.
     /// @param token The token the primary terminal was set for.
@@ -51,11 +45,6 @@ interface IJBDirectory {
     /// @return The project's controller.
     function controllerOf(uint256 projectId) external view returns (IERC165);
 
-    /// @notice Returns whether an address is allowed to set a project's first controller on its behalf.
-    /// @param addr The address to check.
-    /// @return A flag indicating whether the address is allowed.
-    function isAllowedToSetFirstController(address addr) external view returns (bool);
-
     /// @notice Returns whether a terminal is one of a project's terminals.
     /// @param projectId The ID of the project to check.
     /// @param terminal The terminal to check.
@@ -77,11 +66,6 @@ interface IJBDirectory {
     /// @param projectId The ID of the project to set the controller of.
     /// @param controller The controller to set.
     function setControllerOf(uint256 projectId, IERC165 controller) external;
-
-    /// @notice Sets whether an address is allowed to set a project's first controller on its behalf.
-    /// @param addr The address to set the permission for.
-    /// @param flag A flag indicating whether the address is allowed.
-    function setIsAllowedToSetFirstController(address addr, bool flag) external;
 
     /// @notice Sets a project's primary terminal for a specific token.
     /// @param projectId The ID of the project to set the primary terminal of.
