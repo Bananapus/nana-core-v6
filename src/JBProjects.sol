@@ -26,6 +26,9 @@ contract JBProjects is ERC721, ERC2771Context, Ownable, IJBProjects, IJBPayerTra
     /// @notice Thrown when the native value sent does not equal the required creation fee.
     error JBProjects_InvalidCreationFee(uint256 value, uint256 requiredFee);
 
+    /// @notice Thrown when a caller other than the project's owner attempts to update a project-owned setting.
+    error JBProjects_Unauthorized(uint256 projectId, address caller, address owner);
+
     /// @notice Thrown when a non-zero creation fee is configured without a fee receiver.
     error JBProjects_ZeroCreationFeeReceiver();
 
@@ -55,6 +58,11 @@ contract JBProjects is ERC721, ERC2771Context, Ownable, IJBProjects, IJBPayerTra
 
     /// @notice The contract resolving each project ID to its ERC721 URI.
     IJBTokenUriResolver public override tokenUriResolver;
+
+    /// @notice The optional per-project contract resolving a project ID to its ERC-721 URI, overriding
+    /// `tokenUriResolver` when non-zero.
+    /// @custom:param projectId The ID of the project to get the token URI resolver of.
+    mapping(uint256 projectId => IJBTokenUriResolver) public override tokenUriResolverOf;
 
     //*********************************************************************//
     // ------------------- public transient properties ------------------- //
@@ -124,6 +132,26 @@ contract JBProjects is ERC721, ERC2771Context, Ownable, IJBProjects, IJBPayerTra
         emit SetTokenUriResolver({resolver: resolver, caller: _msgSender()});
     }
 
+    /// @notice Set a project-specific contract that resolves the project's NFT metadata (the `tokenURI`), overriding
+    /// the global `tokenUriResolver`. Pass `address(0)` to fall back to the global resolver.
+    /// @dev Only the project's current ERC-721 owner can change its resolver. Reverts via `ownerOf` if the project
+    /// does not exist.
+    /// @param projectId The ID of the project to set the resolver for.
+    /// @param resolver The address of the project-specific resolver, or the zero address to clear the override.
+    function setTokenUriResolverOf(uint256 projectId, IJBTokenUriResolver resolver) external override {
+        // Resolve the ERC-721 owner (reverts if the project does not exist) and require the caller to match.
+        address owner = ownerOf(projectId);
+        address sender = _msgSender();
+        if (sender != owner) {
+            revert JBProjects_Unauthorized({projectId: projectId, caller: sender, owner: owner});
+        }
+
+        // Store the per-project resolver override.
+        tokenUriResolverOf[projectId] = resolver;
+
+        emit SetProjectTokenUriResolver({projectId: projectId, resolver: resolver, caller: sender});
+    }
+
     //*********************************************************************//
     // ----------------------- public transactions ----------------------- //
     //*********************************************************************//
@@ -174,11 +202,13 @@ contract JBProjects is ERC721, ERC2771Context, Ownable, IJBProjects, IJBPayerTra
     }
 
     /// @notice Returns the URI where the ERC-721 standard JSON of a project is hosted.
+    /// @dev Uses the project-specific resolver when configured, falling back to the global `tokenUriResolver`.
     /// @param projectId The ID of the project to get a URI of.
     /// @return The token URI to use for the provided `projectId`.
     function tokenURI(uint256 projectId) public view override returns (string memory) {
-        // Keep a reference to the resolver.
-        IJBTokenUriResolver resolver = tokenUriResolver;
+        // Prefer the per-project resolver override; fall back to the global resolver when unset.
+        IJBTokenUriResolver resolver = tokenUriResolverOf[projectId];
+        if (resolver == IJBTokenUriResolver(address(0))) resolver = tokenUriResolver;
 
         // If there's no resolver, there's no URI.
         if (resolver == IJBTokenUriResolver(address(0))) return "";

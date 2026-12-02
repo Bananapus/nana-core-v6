@@ -34,6 +34,7 @@ import {JBConstants} from "./libraries/JBConstants.sol";
 import {JBPayerTrackerLib} from "./libraries/JBPayerTrackerLib.sol";
 import {JBRulesetMetadataResolver} from "./libraries/JBRulesetMetadataResolver.sol";
 import {JBSplitGroupIds} from "./libraries/JBSplitGroupIds.sol";
+import {JBAccountingContext} from "./structs/JBAccountingContext.sol";
 import {JBRuleset} from "./structs/JBRuleset.sol";
 import {JBRulesetConfig} from "./structs/JBRulesetConfig.sol";
 import {JBRulesetMetadata} from "./structs/JBRulesetMetadata.sol";
@@ -77,6 +78,10 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
 
     /// @notice Thrown when the caller is not allowed to mint and is not a terminal or data hook for the project.
     error JBController_MintNotAllowedAndNotTerminalOrHook(address caller);
+
+    /// @notice Thrown when launching a project whose terminal accounting context currency lacks a usable price feed
+    /// against the initial ruleset's base currency.
+    error JBController_MissingPriceFeed(uint256 projectId, uint256 pricingCurrency, uint256 unitCurrency);
 
     /// @notice Thrown when there are no reserved tokens to send to splits.
     error JBController_NoReservedTokens(uint256 projectId);
@@ -466,19 +471,13 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
 
         originalPayer = address(0);
 
-        // If provided, set the project's metadata URI.
-        if (bytes(projectUri).length > 0) {
-            uriOf[projectId] = projectUri;
-        }
-
-        // Set this contract as the project's controller in the directory.
-        DIRECTORY.setControllerOf({projectId: projectId, controller: IERC165(this)});
-
-        // Configure the terminals.
-        _configureTerminals({projectId: projectId, terminalConfigurations: terminalConfigurations});
-
-        // Queue the rulesets.
-        uint256 rulesetId = _queueRulesets({projectId: projectId, rulesetConfigurations: rulesetConfigurations});
+        // Set the project's URI, register this controller, configure terminals, queue rulesets, and validate feeds.
+        uint256 rulesetId = _configureLaunch({
+            projectId: projectId,
+            projectUri: projectUri,
+            rulesetConfigurations: rulesetConfigurations,
+            terminalConfigurations: terminalConfigurations
+        });
 
         emit LaunchProject({
             rulesetId: rulesetId, projectId: projectId, projectUri: projectUri, memo: memo, caller: _msgSender()
@@ -544,19 +543,13 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
             revert JBController_RulesetsAlreadyLaunched({projectId: projectId});
         }
 
-        // If provided, set the project's metadata URI.
-        if (bytes(projectUri).length > 0) {
-            uriOf[projectId] = projectUri;
-        }
-
-        // Set this contract as the project's controller in the directory.
-        DIRECTORY.setControllerOf({projectId: projectId, controller: IERC165(this)});
-
-        // Configure the terminals.
-        _configureTerminals({projectId: projectId, terminalConfigurations: terminalConfigurations});
-
-        // Queue the rulesets.
-        rulesetId = _queueRulesets({projectId: projectId, rulesetConfigurations: rulesetConfigurations});
+        // Set the project's URI, register this controller, configure terminals, queue rulesets, and validate feeds.
+        rulesetId = _configureLaunch({
+            projectId: projectId,
+            projectUri: projectUri,
+            rulesetConfigurations: rulesetConfigurations,
+            terminalConfigurations: terminalConfigurations
+        });
 
         emit LaunchRulesets({
             rulesetId: rulesetId, projectId: projectId, projectUri: projectUri, memo: memo, caller: _msgSender()
@@ -994,6 +987,44 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
     // ---------------------- internal transactions ---------------------- //
     //*********************************************************************//
 
+    /// @notice Configures a launching project's URI, controller, terminals, rulesets, and validates cross-currency
+    /// launch price feeds.
+    /// @param projectId The ID of the project being launched.
+    /// @param projectUri The project's metadata URI. Empty string leaves it unchanged.
+    /// @param rulesetConfigurations The rulesets to queue.
+    /// @param terminalConfigurations The terminals to set up.
+    /// @return rulesetId The ID of the last ruleset that was successfully queued.
+    function _configureLaunch(
+        uint256 projectId,
+        string calldata projectUri,
+        JBRulesetConfig[] calldata rulesetConfigurations,
+        JBTerminalConfig[] calldata terminalConfigurations
+    )
+        internal
+        returns (uint256 rulesetId)
+    {
+        // If provided, set the project's metadata URI.
+        if (bytes(projectUri).length > 0) {
+            uriOf[projectId] = projectUri;
+        }
+
+        // Set this contract as the project's controller in the directory.
+        DIRECTORY.setControllerOf({projectId: projectId, controller: IERC165(this)});
+
+        // Configure the terminals.
+        _configureTerminals({projectId: projectId, terminalConfigurations: terminalConfigurations});
+
+        // Queue the rulesets.
+        rulesetId = _queueRulesets({projectId: projectId, rulesetConfigurations: rulesetConfigurations});
+
+        // Fail fast if any configured terminal accounting context requires a price feed that is not usable.
+        _validateLaunchPriceFeeds({
+            projectId: projectId,
+            rulesetConfigurations: rulesetConfigurations,
+            terminalConfigurations: terminalConfigurations
+        });
+    }
+
     /// @notice Set up a project's terminals.
     /// @param projectId The ID of the project to set up terminals for.
     /// @param terminalConfigurations The terminals to set up.
@@ -1074,10 +1105,8 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
                 projectId: projectId, rulesetId: ruleset.id, fundAccessLimitGroups: rulesetConfig.fundAccessLimitGroups
             });
 
-            // If this is the last configuration being queued, return the ruleset's ID.
-            if (i == rulesetConfigurations.length - 1) {
-                rulesetId = ruleset.id;
-            }
+            // Keep track of the most recently queued ruleset's ID so the last iteration's ID is returned.
+            rulesetId = ruleset.id;
             unchecked {
                 ++i;
             }
@@ -1281,15 +1310,13 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
         IJBToken token = TOKENS.mintFor({holder: address(this), projectId: projectId, count: tokenCount});
 
         // Send reserved tokens to splits and get a reference to the amount left after the splits have all been paid.
-        uint256 leftoverTokenCount = tokenCount == 0
-            ? 0
-            : _sendReservedTokensToSplitGroupOf({
-                projectId: projectId,
-                rulesetId: ruleset.id,
-                groupId: JBSplitGroupIds.RESERVED_TOKENS,
-                tokenCount: tokenCount,
-                token: token
-            });
+        uint256 leftoverTokenCount = _sendReservedTokensToSplitGroupOf({
+            projectId: projectId,
+            rulesetId: ruleset.id,
+            groupId: JBSplitGroupIds.RESERVED_TOKENS,
+            tokenCount: tokenCount,
+            token: token
+        });
 
         // Mint any leftover tokens to the project owner.
         if (leftoverTokenCount > 0) {
@@ -1414,5 +1441,60 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
     /// @return The project's upcoming ruleset.
     function _upcomingRulesetOf(uint256 projectId) internal view returns (JBRuleset memory) {
         return RULESETS.upcomingOf(projectId);
+    }
+
+    /// @notice Verifies that every cross-currency terminal accounting context configured at launch has a usable price
+    /// feed against the initial ruleset's base currency.
+    /// @dev Reverts with `JBController_MissingPriceFeed` if a required price feed returns zero; missing or reverting
+    /// feeds propagate their underlying revert directly, preventing launches whose first payment would revert during
+    /// currency conversion.
+    /// @param projectId The ID of the project being launched.
+    /// @param rulesetConfigurations The ruleset configurations being queued.
+    /// @param terminalConfigurations The terminal configurations being set up.
+    function _validateLaunchPriceFeeds(
+        uint256 projectId,
+        JBRulesetConfig[] calldata rulesetConfigurations,
+        JBTerminalConfig[] calldata terminalConfigurations
+    )
+        internal
+        view
+    {
+        // Nothing to validate when either rulesets or terminals are omitted at launch.
+        if (rulesetConfigurations.length == 0 || terminalConfigurations.length == 0) return;
+
+        // Payments are priced against the initial ruleset's base currency.
+        uint256 baseCurrency = rulesetConfigurations[0].metadata.baseCurrency;
+
+        for (uint256 i; i < terminalConfigurations.length;) {
+            JBAccountingContext[] calldata accountingContexts = terminalConfigurations[i].accountingContextsToAccept;
+
+            for (uint256 j; j < accountingContexts.length;) {
+                uint256 contextCurrency = accountingContexts[j].currency;
+
+                // Only cross-currency contexts require a price feed; same-currency payments convert 1:1.
+                if (contextCurrency != baseCurrency) {
+                    // Match `JBTerminalStore._computePayFrom` lookup direction: price of one `baseCurrency` unit
+                    // denominated in `contextCurrency`. Let missing/reverting feeds propagate directly; also fail fast
+                    // if a feed returns 0 (e.g. stale or unavailable).
+                    uint256 price = PRICES.pricePerUnitOf({
+                        projectId: projectId, pricingCurrency: contextCurrency, unitCurrency: baseCurrency, decimals: 18
+                    });
+
+                    if (price == 0) {
+                        revert JBController_MissingPriceFeed({
+                            projectId: projectId, pricingCurrency: contextCurrency, unitCurrency: baseCurrency
+                        });
+                    }
+                }
+
+                unchecked {
+                    ++j;
+                }
+            }
+
+            unchecked {
+                ++i;
+            }
+        }
     }
 }

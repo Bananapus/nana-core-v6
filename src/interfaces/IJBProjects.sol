@@ -19,6 +19,12 @@ interface IJBProjects is IERC721 {
     /// @param caller The address that set the fee.
     event SetCreationFee(uint256 fee, address payable receiver, address caller);
 
+    /// @notice A project's token URI resolver override was set or cleared.
+    /// @param projectId The ID of the project whose resolver was set.
+    /// @param resolver The new project-specific token URI resolver, or the zero address if cleared.
+    /// @param caller The address that set the resolver.
+    event SetProjectTokenUriResolver(uint256 indexed projectId, IJBTokenUriResolver indexed resolver, address caller);
+
     /// @notice The token URI resolver was set.
     /// @param resolver The new token URI resolver.
     /// @param caller The address that set the resolver.
@@ -39,6 +45,10 @@ interface IJBProjects is IERC721 {
     /// @notice Returns the token URI resolver.
     function tokenUriResolver() external view returns (IJBTokenUriResolver);
 
+    /// @notice Returns the optional per-project token URI resolver override for a project.
+    /// @param projectId The ID of the project to get the token URI resolver of.
+    function tokenUriResolverOf(uint256 projectId) external view returns (IJBTokenUriResolver);
+
     /// @notice Creates a new project and mints the project's ERC-721 to the specified owner.
     /// @param owner The address that will own the new project's ERC-721.
     /// @return projectId The ID of the newly created project.
@@ -52,4 +62,10 @@ interface IJBProjects is IERC721 {
     /// @notice Sets the token URI resolver used to retrieve project token URIs.
     /// @param resolver The new token URI resolver.
     function setTokenUriResolver(IJBTokenUriResolver resolver) external;
+
+    /// @notice Sets a project-specific token URI resolver override.
+    /// @param projectId The ID of the project to set the token URI resolver for.
+    /// @param resolver The new project-specific token URI resolver, or the zero address to fall back to the global
+    /// resolver.
+    function setTokenUriResolverOf(uint256 projectId, IJBTokenUriResolver resolver) external;
 }

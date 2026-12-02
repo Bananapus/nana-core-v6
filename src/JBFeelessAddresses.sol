@@ -16,8 +16,21 @@ contract JBFeelessAddresses is Ownable, IJBFeelessAddresses, IERC165 {
     // --------------------------- custom errors ------------------------- //
     //*********************************************************************//
 
+    /// @notice Thrown when attempting to accept a pending feeless hook before its activation delay has elapsed.
+    error JBFeelessAddresses_FeelessHookDelayNotElapsed(uint48 activateAt, uint256 currentTimestamp);
+
     /// @notice Thrown when the provided feeless hook does not support the `IJBFeelessHook` interface.
     error JBFeelessAddresses_InvalidFeelessHook(IJBFeelessHook hook);
+
+    /// @notice Thrown when attempting to accept a pending feeless hook when none has been proposed.
+    error JBFeelessAddresses_NoPendingFeelessHook();
+
+    //*********************************************************************//
+    // ------------------------- public constants ------------------------ //
+    //*********************************************************************//
+
+    /// @notice The minimum delay between proposing a non-zero feeless hook and activating it.
+    uint256 public constant override FEELESS_HOOK_DELAY = 7 days;
 
     //*********************************************************************//
     // --------------------- public stored properties -------------------- //
@@ -27,6 +40,13 @@ contract JBFeelessAddresses is Ownable, IJBFeelessAddresses, IERC165 {
     /// @dev OR'd with the mappings — the hook can only widen the feeless set, never shrink it. `address(0)` disables
     /// hook consultation.
     IJBFeelessHook public override feelessHook;
+
+    /// @notice The feeless hook currently queued for activation after `pendingFeelessHookActivateAt`.
+    /// @dev `address(0)` means no proposal is pending.
+    IJBFeelessHook public override pendingFeelessHook;
+
+    /// @notice The earliest timestamp at which `pendingFeelessHook` may be activated via `acceptFeelessHook`.
+    uint48 public override pendingFeelessHookActivateAt;
 
     //*********************************************************************//
     // -------------------- internal stored properties ------------------- //
@@ -49,15 +69,61 @@ contract JBFeelessAddresses is Ownable, IJBFeelessAddresses, IERC165 {
     // ---------------------- external transactions ---------------------- //
     //*********************************************************************//
 
-    /// @notice Add or remove an address from the global (all-project) fee-exempt list.
-    /// @dev Equivalent to `setFeelessAddressFor(0, addr, flag)`.
-    /// @dev Can only be called by this contract's owner (typically the protocol multisig).
-    /// @param addr The address to set as feeless or not feeless.
-    /// @param flag Whether the address should be feeless (`true`) or not feeless (`false`).
-    function setFeelessAddress(address addr, bool flag) external virtual override onlyOwner {
-        _isFeelessFor[0][addr] = flag;
+    /// @notice Activates the pending feeless hook once its activation delay has elapsed.
+    /// @dev Can only be called by this contract's owner (typically the protocol multisig). Reverts if no hook is
+    /// pending or if `block.timestamp < pendingFeelessHookActivateAt`.
+    function acceptFeelessHook() external virtual override onlyOwner {
+        // Require a pending proposal before activating.
+        IJBFeelessHook hook = pendingFeelessHook;
+        if (address(hook) == address(0)) revert JBFeelessAddresses_NoPendingFeelessHook();
 
-        emit SetFeelessAddress({projectId: 0, addr: addr, isFeeless: flag, caller: _msgSender()});
+        // Enforce the 7-day waiting period so projects and users can observe a new hook before it takes effect.
+        uint48 activateAt = pendingFeelessHookActivateAt;
+        // forge-lint: disable-next-line(block-timestamp)
+        if (block.timestamp < activateAt) {
+            revert JBFeelessAddresses_FeelessHookDelayNotElapsed({
+                activateAt: activateAt, currentTimestamp: block.timestamp
+            });
+        }
+
+        // Activate the hook and clear the pending proposal.
+        feelessHook = hook;
+        delete pendingFeelessHook;
+        delete pendingFeelessHookActivateAt;
+
+        emit SetFeelessHook({hook: hook, caller: _msgSender()});
+    }
+
+    /// @notice Proposes a new non-zero feeless hook for activation after `FEELESS_HOOK_DELAY`, or immediately disables
+    /// the active hook and clears any pending proposal when `address(0)` is passed.
+    /// @dev Can only be called by this contract's owner (typically the protocol multisig). Passing `address(0)` takes
+    /// effect immediately without waiting for `FEELESS_HOOK_DELAY` so a misbehaving hook can be disabled right away.
+    /// Non-zero hooks must report ERC-165 support for `IJBFeelessHook` or this call reverts.
+    /// @param hook The new hook to queue, or `address(0)` to immediately disable hook consultation and clear any
+    /// pending proposal.
+    function proposeFeelessHook(IJBFeelessHook hook) external virtual override onlyOwner {
+        // Clearing to `address(0)` takes effect immediately so an emergency disable of a buggy hook is never delayed.
+        if (address(hook) == address(0)) {
+            delete pendingFeelessHook;
+            delete pendingFeelessHookActivateAt;
+            feelessHook = IJBFeelessHook(address(0));
+
+            emit SetFeelessHook({hook: hook, caller: _msgSender()});
+            return;
+        }
+
+        // Verify the proposed hook implements `IJBFeelessHook` before starting the activation delay.
+        if (!hook.supportsInterface(type(IJBFeelessHook).interfaceId)) {
+            revert JBFeelessAddresses_InvalidFeelessHook(hook);
+        }
+
+        // Queue the hook for activation after `FEELESS_HOOK_DELAY`. Casting to `uint48` is safe for millions of years.
+        // forge-lint: disable-next-line(unsafe-typecast)
+        uint48 activateAt = uint48(block.timestamp + FEELESS_HOOK_DELAY);
+        pendingFeelessHook = hook;
+        pendingFeelessHookActivateAt = activateAt;
+
+        emit ProposeFeelessHook({hook: hook, activateAt: activateAt, caller: _msgSender()});
     }
 
     /// @notice Add or remove an address from a project's fee-exempt list.
@@ -70,20 +136,6 @@ contract JBFeelessAddresses is Ownable, IJBFeelessAddresses, IERC165 {
         _isFeelessFor[projectId][addr] = flag;
 
         emit SetFeelessAddress({projectId: projectId, addr: addr, isFeeless: flag, caller: _msgSender()});
-    }
-
-    /// @notice Sets (or clears) the feeless hook consulted by `isFeelessFor`.
-    /// @dev Can only be called by this contract's owner (typically the protocol multisig).
-    /// @dev If `hook` is non-zero, it must report ERC-165 support for `IJBFeelessHook` or this call reverts.
-    /// @param hook The new hook. Pass `address(0)` to disable hook consultation.
-    function setFeelessHook(IJBFeelessHook hook) external virtual override onlyOwner {
-        if (address(hook) != address(0) && !hook.supportsInterface(type(IJBFeelessHook).interfaceId)) {
-            revert JBFeelessAddresses_InvalidFeelessHook(hook);
-        }
-
-        feelessHook = hook;
-
-        emit SetFeelessHook({hook: hook, caller: _msgSender()});
     }
 
     //*********************************************************************//
