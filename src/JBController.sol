@@ -711,6 +711,21 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
         return _sendReservedTokensToSplitsOf(projectId);
     }
 
+    /// @notice Configures cross-ruleset durable locked splits for a project's split groups. Active durable locked
+    /// splits persist across ruleset changes until their lock expires and must be preserved in subsequent updates.
+    /// @dev Can only be called by the project's owner or an operator with `SET_SPLIT_GROUPS` permission.
+    /// @param projectId The ID of the project to set the durable locked split groups of.
+    /// @param splitGroups An array of split groups containing durable locked splits to set.
+    function setLockedSplitGroupsOf(uint256 projectId, JBSplitGroup[] calldata splitGroups) external override {
+        // Enforce permissions.
+        _requirePermissionFrom({
+            account: _ownerOf(projectId), projectId: projectId, permissionId: JBPermissionIds.SET_SPLIT_GROUPS
+        });
+
+        // Set the durable locked split groups.
+        SPLITS.setLockedSplitGroupsOf({projectId: projectId, splitGroups: splitGroups});
+    }
+
     /// @notice Configures how a project distributes payouts and reserved tokens. Locked splits from the current
     /// configuration must be preserved in the new split groups.
     /// @dev Can only be called by the project's owner or an operator with `SET_SPLIT_GROUPS` permission.
