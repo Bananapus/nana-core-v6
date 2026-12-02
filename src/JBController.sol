@@ -84,6 +84,9 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
     /// @notice Thrown when the caller is not the directory.
     error JBController_OnlyDirectory(address sender, IJBDirectory directory);
 
+    /// @notice Thrown when a caller other than the project's owner attempts to permanently seal project commitments.
+    error JBController_OnlyProjectOwner(uint256 projectId, address caller, address owner);
+
     /// @notice Thrown when migrating a project that still has pending reserved tokens.
     error JBController_PendingReservedTokens(uint256 pendingReservedTokenBalance);
 
@@ -700,6 +703,55 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
         rulesetId = _queueRulesets({projectId: projectId, rulesetConfigurations: rulesetConfigurations});
 
         emit QueueRulesets({rulesetId: rulesetId, projectId: projectId, memo: memo, caller: _msgSender()});
+    }
+
+    /// @notice Permanently seals a project's price feed list for an exact currency pair so no feeds can be added or
+    /// modified for that direction.
+    /// @dev Strictly restricted to the project's owner; delegated operators (including `ROOT`) cannot call this.
+    /// @param projectId The ID of the project to seal the price feed pair for.
+    /// @param pricingCurrency The currency that the feed's returned price is denominated in.
+    /// @param unitCurrency The currency whose unit is priced by the feed.
+    function sealPriceFeedFor(uint256 projectId, uint256 pricingCurrency, uint256 unitCurrency) external override {
+        // Restrict irreversible seals strictly to the project NFT owner, excluding delegated operators.
+        _requireProjectOwner(projectId);
+
+        // Forward to the price registry to permanently freeze the exact pair.
+        PRICES.sealPriceFeedFor({projectId: projectId, pricingCurrency: pricingCurrency, unitCurrency: unitCurrency});
+    }
+
+    /// @notice Permanently seals selected project commitments across `JBRulesets`, `JBDirectory`, and `JBPrices` in one
+    /// transaction.
+    /// @dev Strictly restricted to the project's owner; delegated operators (including `ROOT`) cannot call this. Each
+    /// requested seal is one-way and irreversible.
+    /// @param projectId The ID of the project to seal commitments for.
+    /// @param rulesetFlagsMask The bitwise OR of `JBSealedFlags` constants to seal in `JBRulesets`, or 0 to skip.
+    /// @param sealController Whether to permanently seal controller changes in `JBDirectory`.
+    /// @param sealTerminals Whether to permanently seal terminal list changes in `JBDirectory`.
+    /// @param optOutDefaultPriceFeeds Whether to permanently opt out of protocol default price feeds in `JBPrices`.
+    function sealProjectOf(
+        uint256 projectId,
+        uint256 rulesetFlagsMask,
+        bool sealController,
+        bool sealTerminals,
+        bool optOutDefaultPriceFeeds
+    )
+        external
+        override
+    {
+        // Restrict irreversible seals strictly to the project NFT owner, excluding delegated operators.
+        _requireProjectOwner(projectId);
+
+        // Seal ruleset metadata flags and/or ruleset queueing when requested.
+        if (rulesetFlagsMask != 0) RULESETS.sealFlagsOf({projectId: projectId, mask: rulesetFlagsMask});
+
+        // Seal controller changes directly in the directory when requested.
+        if (sealController) DIRECTORY.sealControllerOf(projectId);
+
+        // Seal terminal list changes directly in the directory when requested.
+        if (sealTerminals) DIRECTORY.sealTerminalsOf(projectId);
+
+        // Permanently opt out of protocol default price feeds when requested.
+        if (optOutDefaultPriceFeeds) PRICES.optOutDefaultPriceFeedsFor(projectId);
     }
 
     /// @notice Mints and distributes all pending reserved tokens to the project's reserved token split recipients.
@@ -1407,6 +1459,19 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
     /// @return The owner of the project.
     function _ownerOf(uint256 projectId) internal view returns (address) {
         return PROJECTS.ownerOf(projectId);
+    }
+
+    /// @notice Reverts unless `_msgSender()` is the project's NFT owner.
+    /// @dev Excludes delegated operators (including `ROOT`) so irreversible project seals require direct owner
+    /// authorization.
+    /// @param projectId The ID of the project to check ownership for.
+    function _requireProjectOwner(uint256 projectId) internal view {
+        address sender = _msgSender();
+        address owner = _ownerOf(projectId);
+
+        if (sender != owner) {
+            revert JBController_OnlyProjectOwner({projectId: projectId, caller: sender, owner: owner});
+        }
     }
 
     /// @notice The project's upcoming ruleset.

@@ -9,6 +9,7 @@ import {IJBDirectory} from "./interfaces/IJBDirectory.sol";
 import {IJBRulesetApprovalHook} from "./interfaces/IJBRulesetApprovalHook.sol";
 import {IJBRulesets} from "./interfaces/IJBRulesets.sol";
 import {JBConstants} from "./libraries/JBConstants.sol";
+import {JBSealedFlags} from "./libraries/JBSealedFlags.sol";
 import {JBRuleset} from "./structs/JBRuleset.sol";
 import {JBRulesetWeightCache} from "./structs/JBRulesetWeightCache.sol";
 
@@ -35,11 +36,21 @@ contract JBRulesets is JBControlled, IJBRulesets {
     /// @notice Thrown when the ruleset's start plus duration exceeds the uint48 maximum.
     error JBRulesets_InvalidRulesetEndTime(uint256 timestamp, uint256 limit);
 
+    /// @notice Thrown when `sealFlagsOf` receives bits outside `JBSealedFlags.VALID_MASK`, so undefined bits cannot be
+    /// permanently written into storage.
+    error JBRulesets_InvalidSealMask(uint256 mask);
+
     /// @notice Thrown when the ruleset weight exceeds the uint112 maximum.
     error JBRulesets_InvalidWeight(uint256 weight, uint256 limit);
 
     /// @notice Thrown when the weight cut percent exceeds 100%.
     error JBRulesets_InvalidWeightCutPercent(uint256 percent);
+
+    /// @notice Thrown when queueing a new ruleset for a project whose `JBSealedFlags.QUEUE_RULESETS` seal is active.
+    error JBRulesets_RulesetQueueSealed(uint256 projectId);
+
+    /// @notice Thrown when a queued ruleset's metadata enables one or more flags that have been permanently sealed.
+    error JBRulesets_SealedFlagEnabled(uint256 projectId, uint256 conflictingFlags);
 
     /// @notice Thrown when too many weight-cut iterations remain and the weight cache must be populated first.
     error JBRulesets_WeightCacheRequired(uint256 projectId);
@@ -62,6 +73,13 @@ contract JBRulesets is JBControlled, IJBRulesets {
     /// @custom:param projectId The ID of the project to get the latest ruleset ID of.
     /// @return latestRulesetIdOf The `rulesetId` of the project's latest ruleset.
     mapping(uint256 projectId => uint256) public override latestRulesetIdOf;
+
+    /// @notice The one-way bitmap of permanently sealed ruleset flags for a project.
+    /// @dev Bits are OR-only and can never be cleared once set. Bits 68 through 76 match the corresponding metadata
+    /// flag positions in `JBRulesetMetadataResolver` and are masked to zero on every read; bit 0
+    /// (`JBSealedFlags.QUEUE_RULESETS`) permanently blocks queueing new rulesets.
+    /// @custom:param projectId The ID of the project to get the sealed flags of.
+    mapping(uint256 projectId => uint256) public override sealedFlagsOf;
 
     //*********************************************************************//
     // --------------------- internal stored properties ------------------- //
@@ -132,6 +150,9 @@ contract JBRulesets is JBControlled, IJBRulesets {
         onlyControllerOf(projectId)
         returns (JBRuleset memory)
     {
+        // Enforce one-way seals before queuing a new ruleset.
+        _enforceSealsForQueue({projectId: projectId, metadata: metadata});
+
         // Duration must fit in a uint32.
         if (duration > type(uint32).max) revert JBRulesets_InvalidRulesetDuration(duration, type(uint32).max);
 
@@ -216,6 +237,23 @@ contract JBRulesets is JBControlled, IJBRulesets {
 
         // Return the struct for the new ruleset's ID, with metadata.
         return _getStructFor({projectId: projectId, rulesetId: rulesetId, withMetadata: true});
+    }
+
+    /// @notice Permanently seals one or more ruleset flags for a project.
+    /// @dev Only the project's current controller can call this. Sealed bits are OR-ed into `sealedFlagsOf` and can
+    /// never be cleared. Sealing a metadata flag bit immediately clears it on all ruleset reads and blocks future
+    /// rulesets from enabling it; sealing `JBSealedFlags.QUEUE_RULESETS` permanently blocks queueing new rulesets.
+    /// @param projectId The ID of the project to seal flags for.
+    /// @param mask The bitwise OR of `JBSealedFlags` constants to seal.
+    function sealFlagsOf(uint256 projectId, uint256 mask) external override onlyControllerOf(projectId) {
+        // Reject any bit outside the defined seal flags so undefined bits can never be permanently locked in storage.
+        if ((mask & ~JBSealedFlags.VALID_MASK) != 0) revert JBRulesets_InvalidSealMask(mask);
+
+        // Combine the new seal bits into the project's OR-only bitmap.
+        uint256 updated = sealedFlagsOf[projectId] | mask;
+        sealedFlagsOf[projectId] = updated;
+
+        emit SealFlags({projectId: projectId, mask: mask, sealedFlags: updated, caller: msg.sender});
     }
 
     /// @notice Cache the value of the ruleset weight for a specific ruleset.
@@ -962,6 +1000,24 @@ contract JBRulesets is JBControlled, IJBRulesets {
         return 0;
     }
 
+    /// @notice Reverts if queueing a ruleset or any of its metadata flags violates the project's one-way seals.
+    /// @param projectId The ID of the project to check seals for.
+    /// @param metadata The packed metadata of the ruleset being queued.
+    function _enforceSealsForQueue(uint256 projectId, uint256 metadata) internal view {
+        uint256 sealedFlags = sealedFlagsOf[projectId];
+
+        // Block all new rulesets if queueing itself has been permanently sealed.
+        if ((sealedFlags & JBSealedFlags.QUEUE_RULESETS) != 0) {
+            revert JBRulesets_RulesetQueueSealed(projectId);
+        }
+
+        // Reject any metadata flags that have been permanently sealed off for this project.
+        uint256 conflicting = metadata & (sealedFlags & JBSealedFlags.METADATA_FLAGS_MASK);
+        if (conflicting != 0) {
+            revert JBRulesets_SealedFlagEnabled({projectId: projectId, conflictingFlags: conflicting});
+        }
+    }
+
     /// @notice Unpack a ruleset's packed stored values into a struct.
     /// @dev When `withMetadata` is false, one cold SLOAD (~2,100 gas) is skipped — use this for linked-list traversal
     /// where only id, start, duration, basedOnId, etc. are needed.
@@ -1012,7 +1068,13 @@ contract JBRulesets is JBControlled, IJBRulesets {
         ruleset.weightCutPercent = uint32(packedUserProperties >> 192);
 
         // Load metadata only when needed — saves one cold SLOAD (~2,100 gas) for traversal-only paths.
-        if (withMetadata) ruleset.metadata = _metadataOf[projectId][rulesetId];
+        // Mask out any permanently sealed metadata flags so sealing takes effect immediately across every read path.
+        if (withMetadata) {
+            uint256 metadata = _metadataOf[projectId][rulesetId];
+            uint256 sealedMetadataMask = sealedFlagsOf[projectId] & JBSealedFlags.METADATA_FLAGS_MASK;
+            if (sealedMetadataMask != 0) metadata &= ~sealedMetadataMask;
+            ruleset.metadata = metadata;
+        }
     }
 
     /// @notice A simulated view of the ruleset that would be created if the provided one cycled over (if the project
