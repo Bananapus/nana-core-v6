@@ -2329,14 +2329,14 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
     }
 
     /// @notice Applies `_computeCashOutFee` during execution, consuming any zero-tax `feeFreeSurplusOf` drawdown and
-    /// returning the net beneficiary reclaim amount plus the exact withheld protocol fee.
+    /// returning the net beneficiary reclaim amount plus the exact withheld fee amount.
     /// @param projectId The ID of the project being cashed out from.
     /// @param tokenToReclaim The terminal token being reclaimed.
     /// @param reclaimAmount The gross amount of terminal tokens reclaimed before fees.
     /// @param cashOutTaxRate The effective cash-out tax rate applied to the cash out.
     /// @param beneficiaryIsFeeless Whether the cash-out beneficiary is feeless.
     /// @return netReclaimAmount The net amount of terminal tokens to transfer to the beneficiary.
-    /// @return feeAmount The exact protocol fee withheld from `reclaimAmount`.
+    /// @return feeAmount The exact protocol fee deducted from `reclaimAmount`.
     function _settleCashOutFee(
         uint256 projectId,
         address tokenToReclaim,
@@ -2348,7 +2348,7 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
         returns (uint256 netReclaimAmount, uint256 feeAmount)
     {
         uint256 feeFreeSurplusConsumed;
-        (, feeAmount, feeFreeSurplusConsumed) = _computeCashOutFee({
+        (feeAmount, feeFreeSurplusConsumed) = _computeCashOutFee({
             projectId: projectId,
             tokenToReclaim: tokenToReclaim,
             reclaimAmount: reclaimAmount,
@@ -2363,7 +2363,7 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
             }
         }
 
-        // `feeAmount` is 2.5% of at most `reclaimAmount`.
+        // `feeAmount` is at most 2.5% of `reclaimAmount`.
         unchecked {
             netReclaimAmount = reclaimAmount - feeAmount;
         }
@@ -2571,8 +2571,7 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
         return token == JBConstants.NATIVE_TOKEN ? address(this).balance : IERC20(token).balanceOf(address(this));
     }
 
-    /// @notice Computes the fee-eligible gross basis, protocol fee, and zero-tax `feeFreeSurplusOf` drawdown for a
-    /// cash out.
+    /// @notice Computes the protocol fee and zero-tax `feeFreeSurplusOf` drawdown for a cash out.
     /// @dev Shared by `_cashOutTokensOf`, `previewCashOutFrom`, and `previewCashOutSettlementFrom` so preview and
     /// execution apply identical fee and `feeFreeSurplusOf` rules.
     /// @param projectId The ID of the project being cashed out from.
@@ -2580,7 +2579,6 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
     /// @param reclaimAmount The gross amount of terminal tokens reclaimed before fees.
     /// @param cashOutTaxRate The effective cash-out tax rate applied to the cash out.
     /// @param beneficiaryIsFeeless Whether the cash-out beneficiary is feeless.
-    /// @return feeableAmount The portion of `reclaimAmount` subject to the protocol fee.
     /// @return feeAmount The protocol fee deducted from `reclaimAmount`.
     /// @return feeFreeSurplusConsumed The portion of `feeFreeSurplusOf[projectId][tokenToReclaim]` consumed when
     /// `cashOutTaxRate == 0`.
@@ -2593,11 +2591,12 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
     )
         internal
         view
-        returns (uint256 feeableAmount, uint256 feeAmount, uint256 feeFreeSurplusConsumed)
+        returns (uint256 feeAmount, uint256 feeFreeSurplusConsumed)
     {
         // Fees do not apply when nothing is reclaimed or the beneficiary is feeless.
-        if (reclaimAmount == 0 || beneficiaryIsFeeless) return (0, 0, 0);
+        if (reclaimAmount == 0 || beneficiaryIsFeeless) return (0, 0);
 
+        uint256 feeableAmount;
         if (cashOutTaxRate != 0) {
             // Non-zero tax: the protocol fee applies to the full gross reclaim amount.
             feeableAmount = reclaimAmount;
@@ -2697,7 +2696,7 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
             metadata: metadata
         });
 
-        (, uint256 feeAmount,) = _computeCashOutFee({
+        (uint256 feeAmount,) = _computeCashOutFee({
             projectId: projectId,
             tokenToReclaim: tokenToReclaim,
             reclaimAmount: settlement.reclaimAmount,

@@ -13,8 +13,8 @@ pragma solidity ^0.8.0;
 /// protocol fee.
 /// @custom:member feeAmount The protocol fee deducted from `reclaimAmount`, accounting for beneficiary feeless status,
 /// cash-out tax rate, and `feeFreeSurplusOf`.
-/// @custom:member deliveredOutput The net amount of terminal tokens delivered to the beneficiary (`reclaimAmount -
-/// feeAmount`).
+/// @custom:member deliveredOutput The net amount of terminal tokens transferred to the beneficiary after deducting
+/// protocol fees (`reclaimAmount - feeAmount`), prior to any recipient-side ERC-20 transfer tax.
 struct JBCashOutSettlement {
     uint256 tokensToBurn;
     uint256 effectivePricingCount;
