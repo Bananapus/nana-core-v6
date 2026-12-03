@@ -14,9 +14,6 @@ import {JBConstants} from "./JBConstants.sol";
 /// linked in chronological order, storing exact withheld fee amounts and beneficiaries per bucket. Returning held fees
 /// scans only the 29-day locked window directly, keeping gas strictly O(1) regardless of historical queue depth.
 library JBHeldFees {
-    /// @notice Thrown when adding a held fee would overflow a `uint112` bucket accumulator.
-    error JBHeldFees_OverflowAlert(uint256 value, uint256 limit);
-
     /// @notice Number of day boundaries added to the current UTC day when computing a held fee's unlock day.
     /// @dev Adding 29 days ensures every held fee remains locked for at least 28 full days regardless of the time of
     /// day it was recorded.
@@ -58,26 +55,16 @@ library JBHeldFees {
         // Update the unlock day's bucket in a scoped block so temporaries do not stay live across queue linking.
         {
             JBHeldFeeBucket storage bucket = heldFeeBucketOf[projectId][token][unlockDay];
-            uint112 currentFeeAmount = bucket.feeAmount;
+            uint256 currentFeeAmount = bucket.feeAmount;
 
             // Do not coalesce fees belonging to different beneficiaries into the same bucket; let the caller settle
             // this fee immediately to preserve every beneficiary's exact entitlement.
             if (currentFeeAmount != 0 && bucket.beneficiary != beneficiary) return false;
 
-            // Accumulate exact net and withheld fee amounts and guard against `uint112` truncation.
-            uint256 newNetAmount = uint256(bucket.netAmount) + netAmount;
-            if (newNetAmount > type(uint112).max) {
-                revert JBHeldFees_OverflowAlert({value: newNetAmount, limit: type(uint112).max});
-            }
-            uint256 newFeeAmount = uint256(currentFeeAmount) + feeAmount;
-            if (newFeeAmount > type(uint112).max) {
-                revert JBHeldFees_OverflowAlert({value: newFeeAmount, limit: type(uint112).max});
-            }
-
-            // forge-lint: disable-next-line(unsafe-typecast)
-            bucket.netAmount = uint112(newNetAmount);
-            // forge-lint: disable-next-line(unsafe-typecast)
-            bucket.feeAmount = uint112(newFeeAmount);
+            // Accumulate exact net and withheld fee amounts using checked `uint256` arithmetic so full 36-decimal
+            // token balances are supported without narrow bucket caps.
+            bucket.netAmount += netAmount;
+            bucket.feeAmount = currentFeeAmount + feeAmount;
             if (currentFeeAmount == 0) bucket.beneficiary = beneficiary;
         }
 
@@ -231,10 +218,14 @@ library JBHeldFees {
         day = headDay;
         while (day != 0 && visited < count && index < matched) {
             JBHeldFeeBucket storage bucket = buckets[day];
-            uint112 bucketFee = bucket.feeAmount;
+            uint256 bucketFee = bucket.feeAmount;
             if (bucketFee != 0) {
+                uint256 grossAmount = bucket.netAmount + bucketFee;
+                // Clamp to `uint224.max` when projecting into `JBFee` so large 36-decimal buckets never truncate.
+                // forge-lint: disable-next-line(unsafe-typecast)
+                uint224 viewAmount = grossAmount > type(uint224).max ? type(uint224).max : uint224(grossAmount);
                 heldFees[index] = JBFee({
-                    amount: uint224(bucket.netAmount) + uint224(bucketFee),
+                    amount: viewAmount,
                     beneficiary: bucket.beneficiary,
                     // forge-lint: disable-next-line(unsafe-typecast)
                     unlockTimestamp: uint48(uint256(day) * 1 days)
@@ -272,9 +263,9 @@ library JBHeldFees {
             if (leftoverAmount == 0) break;
 
             JBHeldFeeBucket storage bucket = buckets[day];
-            uint112 bucketFee = bucket.feeAmount;
+            uint256 bucketFee = bucket.feeAmount;
             if (bucketFee != 0) {
-                uint112 bucketNet = bucket.netAmount;
+                uint256 bucketNet = bucket.netAmount;
 
                 if (leftoverAmount >= bucketNet) {
                     // Full bucket refund: return the exact withheld fee and clear the bucket while preserving
@@ -292,10 +283,8 @@ library JBHeldFees {
                     uint256 partialFee = mulDiv({x: bucketFee, y: leftoverAmount, denominator: bucketNet});
                     unchecked {
                         // `leftoverAmount < bucketNet` guarantees `partialFee < bucketFee` and no underflow.
-                        // forge-lint: disable-next-line(unsafe-typecast)
-                        bucket.netAmount = bucketNet - uint112(leftoverAmount);
-                        // forge-lint: disable-next-line(unsafe-typecast)
-                        bucket.feeAmount = bucketFee - uint112(partialFee);
+                        bucket.netAmount = bucketNet - leftoverAmount;
+                        bucket.feeAmount = bucketFee - partialFee;
                         returnedFees += partialFee;
                     }
                     leftoverAmount = 0;

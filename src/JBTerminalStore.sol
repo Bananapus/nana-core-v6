@@ -92,6 +92,9 @@ contract JBTerminalStore is IJBTerminalStore {
     /// @notice Thrown when an accounting context's currency is zero.
     error JBTerminalStore_ZeroAccountingContextCurrency(address token);
 
+    /// @notice Thrown when an accounting context specifies the zero address as its token.
+    error JBTerminalStore_ZeroToken();
+
     //*********************************************************************//
     // ------------------------- public constants ------------------------ //
     //*********************************************************************//
@@ -227,6 +230,9 @@ contract JBTerminalStore is IJBTerminalStore {
         // Record each accounting context.
         for (uint256 i; i < contexts.length;) {
             JBAccountingContext calldata context = contexts[i];
+
+            // Reject the zero address because it is used as the unset-context sentinel.
+            if (context.token == address(0)) revert JBTerminalStore_ZeroToken();
 
             // Make sure the token accounting context isn't already set.
             if (_accountingContextForTokenOf[msg.sender][projectId][context.token].token != address(0)) {

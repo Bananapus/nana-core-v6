@@ -25,9 +25,8 @@ interface IJBPayoutSplitGroupExecutor {
     /// @param originalMessageSender The account that started the payout flow.
     /// @return netPayoutAmount The amount the split recipient actually received (may be less than the
     /// post-fee amount if a split hook accepted a partial pull).
-    /// @return feeEligibleAmount The gross-equivalent of `netPayoutAmount` that should accrue held fees.
-    /// Equals `amount` on a fully-consumed non-feeless payout, `0` on feeless or when the hook took nothing,
-    /// and a scaled value `amount * sent / netOffered` for a partial pull.
+    /// @return feeAmount The exact protocol fee withheld from this split payout.
+    /// @return refundableNetAmount The exact post-fee net outflow backed by `feeAmount` for held-fee refund matching.
     function executePayout(
         JBSplit calldata split,
         uint256 projectId,
@@ -36,7 +35,7 @@ interface IJBPayoutSplitGroupExecutor {
         address originalMessageSender
     )
         external
-        returns (uint256 netPayoutAmount, uint256 feeEligibleAmount);
+        returns (uint256 netPayoutAmount, uint256 feeAmount, uint256 refundableNetAmount);
 }
 
 /// @notice Handles distributing payouts to a project's split recipients. Iterates through each split, sends the
@@ -45,6 +44,13 @@ interface IJBPayoutSplitGroupExecutor {
 /// blocks the others and never changes who the money belongs to.
 /// @dev An internal library: the compiler inlines it into the terminal. It was external while EIP-170 bound.
 library JBPayoutSplitGroupLib {
+    /// @custom:member feeAmount The exact cumulative protocol fee withheld across delivered splits.
+    /// @custom:member refundableNetAmount The exact cumulative post-fee net outflow backed by `feeAmount`.
+    struct JBPayoutFeeTotals {
+        uint256 feeAmount;
+        uint256 refundableNetAmount;
+    }
+
     /// @notice Holds a payout for a split whose recipient could not take it, so anyone can retry it later.
     /// @param heldPayoutOf The terminal's held payout ledger.
     /// @param totalHeldPayoutOf The terminal's aggregate held payout ledger per project and token.
@@ -90,7 +96,7 @@ library JBPayoutSplitGroupLib {
     /// @param token The token of the payout.
     /// @param split The held split.
     /// @param caller The address retrying the payout.
-    /// @return feeEligible The fee basis of the payout, floored to the fee denominator.
+    /// @return feeAmount The exact protocol fee withheld from this payout.
     function processHeldPayout(
         mapping(
             uint256 projectId => mapping(address token => mapping(bytes32 splitHash => uint256 amount))
@@ -102,16 +108,16 @@ library JBPayoutSplitGroupLib {
         address caller
     )
         internal
-        returns (uint256 feeEligible)
+        returns (uint256 feeAmount)
     {
         (uint256 amount,) = JBHeldSplits.take({heldOf: heldPayoutOf, projectId: projectId, token: token, split: split});
         totalHeldPayoutOf[projectId][token] -= amount;
 
-        (uint256 netAmount, uint256 feeBasis) = IJBPayoutSplitGroupExecutor(address(this))
+        uint256 netAmount;
+        (netAmount, feeAmount,) = IJBPayoutSplitGroupExecutor(address(this))
             .executePayout({
             split: split, projectId: projectId, token: token, amount: amount, originalMessageSender: split.beneficiary
         });
-        feeEligible = feeBasis - (feeBasis % 40);
 
         JBHeldSplits.processed({
             projectId: projectId, token: token, split: split, amount: amount, netAmount: netAmount, caller: caller
@@ -151,8 +157,10 @@ library JBPayoutSplitGroupLib {
     /// @param netPayoutAmount The amount the hook is offered (post-fee for non-feeless splits, == amount otherwise).
     /// @param store The terminal store used to credit any refund back to the project and to look up decimals.
     /// @return sent The amount the hook actually received.
-    /// @return feeEligibleAmount The gross-equivalent of `sent` (used for held-fee accounting). Zero for
+    /// @return feeAmount The exact protocol fee withheld from the consumed portion (`amount - refund - sent`). Zero for
     /// feeless splits or when the hook consumed nothing.
+    /// @return refundableNetAmount The exact post-fee net outflow backed by `feeAmount` (`sent` when `feeAmount != 0`,
+    /// otherwise `0`).
     function invokeSplitHookWithPartial(
         JBSplit calldata split,
         uint256 projectId,
@@ -162,7 +170,7 @@ library JBPayoutSplitGroupLib {
         IJBTerminalStore store
     )
         internal
-        returns (uint256 sent, uint256 feeEligibleAmount)
+        returns (uint256 sent, uint256 feeAmount, uint256 refundableNetAmount)
     {
         // Native vs ERC-20 governs the transfer mechanism (push via msg.value vs allowance pull).
         bool isNative = token == JBConstants.NATIVE_TOKEN;
@@ -211,21 +219,23 @@ library JBPayoutSplitGroupLib {
         }
 
         // If the hook took less than offered, refund the proportional gross portion to the project's balance.
-        // refund = amount * (netPayoutAmount - sent) / netPayoutAmount. For full consumption this branch is
+        // `refund = floor(amount * (netPayoutAmount - sent) / netPayoutAmount)`. For full consumption this branch is
         // skipped. For zero consumption this refunds the full `amount` (i.e. the gross, fee allocation included).
+        uint256 refund;
         if (sent < netPayoutAmount) {
-            uint256 refund = mulDiv({x: amount, y: netPayoutAmount - sent, denominator: netPayoutAmount});
+            refund = mulDiv({x: amount, y: netPayoutAmount - sent, denominator: netPayoutAmount});
             if (refund != 0) {
                 store.recordAddedBalanceFor({projectId: projectId, token: token, amount: refund});
             }
         }
 
-        // `netPayoutAmount < amount` iff the terminal deducted a fee above (non-feeless split). Report the
-        // gross-equivalent of what the hook actually consumed so the held fee scales with consumption rather
-        // than with the project's original payout intent.
-        if (netPayoutAmount < amount && sent != 0) {
-            feeEligibleAmount = mulDiv({x: amount, y: sent, denominator: netPayoutAmount});
+        // Exact conservation: `amount` was debited from the project balance, `refund` was returned to the project
+        // balance, and `sent` left to the hook, so `amount - refund - sent` is the exact protocol fee withheld. Since
+        // `refund <= amount - sent` holds for every `0 <= sent <= netPayoutAmount <= amount`, this cannot underflow.
+        unchecked {
+            feeAmount = amount - refund - sent;
         }
+        if (feeAmount != 0) refundableNetAmount = sent;
     }
 
     /// @notice Holds a project owner's leftover payout that the owner could not receive.
@@ -282,7 +292,7 @@ library JBPayoutSplitGroupLib {
     /// @param split The split to pay.
     /// @param payoutAmount The gross amount to pay.
     /// @param caller The address that triggered the payout.
-    /// @return feeEligible The fee basis of this payout, floored to the fee denominator.
+    /// @param feeTotals Running accumulator of exact withheld fees and refundable post-fee net outflows.
     function _sendPayoutToSplit(
         mapping(
             uint256 projectId => mapping(address token => mapping(bytes32 splitHash => uint256 amount))
@@ -293,10 +303,10 @@ library JBPayoutSplitGroupLib {
         uint256 rulesetId,
         JBSplit memory split,
         uint256 payoutAmount,
-        address caller
+        address caller,
+        JBPayoutFeeTotals memory feeTotals
     )
         private
-        returns (uint256 feeEligible)
     {
         uint256 netPayoutAmount;
         try IJBPayoutSplitGroupExecutor(address(this))
@@ -307,13 +317,11 @@ library JBPayoutSplitGroupLib {
             amount: payoutAmount,
             originalMessageSender: split.beneficiary
         }) returns (
-            uint256 sentAmount, uint256 feeBasis
+            uint256 sentAmount, uint256 splitFeeAmount, uint256 splitRefundableNetAmount
         ) {
             netPayoutAmount = sentAmount;
-            // The standard fee is `STANDARD_FEE / MAX_FEE`, currently 25 / 1000 = 1 / 40. The `40` below is
-            // that reduced denominator, not an independent fee parameter. Round each split's fee basis down to
-            // it so aggregation cannot charge more than per-split floors.
-            feeEligible = feeBasis - (feeBasis % 40);
+            feeTotals.feeAmount += splitFeeAmount;
+            feeTotals.refundableNetAmount += splitRefundableNetAmount;
         } catch {
             bytes memory failureReason = JBHeldSplits.boundedRevertData();
             holdPayout({
@@ -349,7 +357,8 @@ library JBPayoutSplitGroupLib {
     /// @param amount The total amount to pay out.
     /// @param caller The original caller of the terminal payout flow.
     /// @return leftoverAmount The leftover amount after split payouts.
-    /// @return amountEligibleForFees The amount of payouts that are eligible for fees.
+    /// @return feeTotals The exact cumulative withheld protocol fees and refundable post-fee net outflows across all
+    /// delivered splits.
     function sendPayoutsToSplitGroupOf(
         IJBSplits splits,
         mapping(
@@ -363,7 +372,7 @@ library JBPayoutSplitGroupLib {
         address caller
     )
         internal
-        returns (uint256 leftoverAmount, uint256 amountEligibleForFees)
+        returns (uint256 leftoverAmount, JBPayoutFeeTotals memory feeTotals)
     {
         // The total percentage available to split.
         uint256 leftoverPercentage = JBConstants.SPLITS_TOTAL_PERCENT;
@@ -393,11 +402,10 @@ library JBPayoutSplitGroupLib {
             // The amount to send to the split.
             uint256 payoutAmount = mulDiv({x: leftoverAmount, y: split.percent, denominator: leftoverPercentage});
 
-            // Send the payout. Returns the fee basis: equals `payoutAmount` (non-feeless) or 0 (feeless) for non-hook
-            // splits and fully-consumed hook splits, and scales with consumed for a partial split-hook pull. Failed
-            // payouts consume the payout limit by design — the try/catch keeps a single bad split from DoS-ing the
-            // rest and holds the amount for that split.
-            amountEligibleForFees += _sendPayoutToSplit({
+            // Send the payout and accumulate its exact withheld fee and refundable net outflow. Failed payouts consume
+            // the payout limit by design — the try/catch keeps a single bad split from DoS-ing the rest and holds the
+            // amount for that split.
+            _sendPayoutToSplit({
                 heldPayoutOf: heldPayoutOf,
                 totalHeldPayoutOf: totalHeldPayoutOf,
                 projectId: projectId,
@@ -405,7 +413,8 @@ library JBPayoutSplitGroupLib {
                 rulesetId: rulesetId,
                 split: split,
                 payoutAmount: payoutAmount,
-                caller: caller
+                caller: caller,
+                feeTotals: feeTotals
             });
 
             if (payoutAmount != 0) {

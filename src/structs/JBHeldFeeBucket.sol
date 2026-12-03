@@ -5,11 +5,11 @@ pragma solidity ^0.8.0;
 /// fixed point number with the same number of decimals as the token's accounting context.
 /// @custom:member feeAmount The exact cumulative fee amount withheld and locked in this unlock day's bucket, as a fixed
 /// point number with the same number of decimals as the token's accounting context.
-/// @custom:member nextDay The next unlock day in the singly linked held-fee queue, or 0 if this bucket is the tail.
 /// @custom:member beneficiary The address that receives fee-project tokens when this bucket's fees are processed.
+/// @custom:member nextDay The next unlock day in the singly linked held-fee queue, or 0 if this bucket is the tail.
 struct JBHeldFeeBucket {
-    uint112 netAmount;
-    uint112 feeAmount;
-    uint32 nextDay;
+    uint256 netAmount;
+    uint256 feeAmount;
     address beneficiary;
+    uint32 nextDay;
 }
