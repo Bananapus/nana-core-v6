@@ -371,6 +371,7 @@ interface IJBController is IERC165, IJBProjectUriRegistry, IJBDirectoryAccessCon
     function setLockedSplitGroupsOf(uint256 projectId, JBSplitGroup[] calldata splitGroups) external;
 
     /// @notice Sets a project's split groups.
+    /// @dev Non-zero `rulesetId` values must reference an existing ruleset for the project.
     /// @param projectId The ID of the project to set the split groups of.
     /// @param rulesetId The ID of the ruleset the split groups should be active in.
     /// @param splitGroups An array of split groups to set.
