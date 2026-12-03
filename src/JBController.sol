@@ -33,6 +33,7 @@ import {IJBTokens} from "./interfaces/IJBTokens.sol";
 import {JBConstants} from "./libraries/JBConstants.sol";
 import {JBPayerTrackerLib} from "./libraries/JBPayerTrackerLib.sol";
 import {JBRulesetMetadataResolver} from "./libraries/JBRulesetMetadataResolver.sol";
+import {JBSealedFlags} from "./libraries/JBSealedFlags.sol";
 import {JBSplitGroupIds} from "./libraries/JBSplitGroupIds.sol";
 import {JBRuleset} from "./structs/JBRuleset.sol";
 import {JBRulesetConfig} from "./structs/JBRulesetConfig.sol";
@@ -60,8 +61,13 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
     // --------------------------- custom errors ------------------------- //
     //*********************************************************************//
 
-    /// @notice Thrown when the project's current ruleset does not allow adding price feeds.
+    /// @notice Thrown when the project's current ruleset does not allow adding price feeds or adding price feeds has
+    /// been permanently sealed.
     error JBController_AddingPriceFeedNotAllowed(uint256 projectId);
+
+    /// @notice Thrown when sealing controller-enforced ruleset flags while the project's controller is not sealed and
+    /// is not being sealed in the same call, since swapping controllers could bypass controller-enforced seals.
+    error JBController_ControllerMustBeSealed(uint256 projectId);
 
     /// @notice Thrown when transferring credits while the current ruleset pauses credit transfers.
     error JBController_CreditTransfersPaused(uint256 projectId, uint256 rulesetId);
@@ -84,6 +90,9 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
     /// @notice Thrown when the caller is not the directory.
     error JBController_OnlyDirectory(address sender, IJBDirectory directory);
 
+    /// @notice Thrown when a caller other than the project's owner attempts to permanently seal project commitments.
+    error JBController_OnlyProjectOwner(uint256 projectId, address caller, address owner);
+
     /// @notice Thrown when migrating a project that still has pending reserved tokens.
     error JBController_PendingReservedTokens(uint256 pendingReservedTokenBalance);
 
@@ -99,6 +108,11 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
     /// @notice Thrown when the project's current ruleset does not allow setting a custom token.
     error JBController_RulesetSetTokenNotAllowed(uint256 projectId);
 
+    /// @notice Thrown when sealing `JBSealedFlags.ALLOW_SET_TERMINALS` while the project's terminals are not sealed and
+    /// are not being sealed in the same call, since `JBDirectory.setTerminalsSealedOf` must be set to prevent
+    /// controller-mediated or post-migration terminal changes.
+    error JBController_TerminalsMustBeSealed(uint256 projectId);
+
     /// @notice Thrown when the terminal did not pull the full token allowance during a payout.
     error JBController_TerminalTokensNotTransferred(address terminal, address token, uint256 allowance);
 
@@ -107,6 +121,17 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
 
     /// @notice Thrown when attempting to mint zero tokens.
     error JBController_ZeroTokensToMint(uint256 projectId, address beneficiary);
+
+    //*********************************************************************//
+    // ----------------------- internal constants ------------------------ //
+    //*********************************************************************//
+
+    /// @notice Bitmask of ruleset seal flags whose runtime enforcement depends on `JBController`, so sealing any of
+    /// them requires the project's controller to also be sealed in `JBDirectory`.
+    uint256 internal constant _CONTROLLER_ENFORCED_SEAL_MASK = JBSealedFlags.ALLOW_OWNER_MINTING
+        | JBSealedFlags.ALLOW_SET_CUSTOM_TOKEN | JBSealedFlags.ALLOW_TERMINAL_MIGRATION
+        | JBSealedFlags.ALLOW_SET_CONTROLLER | JBSealedFlags.ALLOW_ADD_PRICE_FEED
+        | JBSealedFlags.PAUSE_CREDIT_TRANSFERS;
 
     //*********************************************************************//
     // --------------- public immutable stored properties ---------------- //
@@ -217,8 +242,7 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
     /// @notice Registers a price feed so the project can use a new currency for payout limits or surplus allowances.
     /// @dev Can only be called by the project's owner or an operator with `ADD_PRICE_FEED` permission. When a current
     /// ruleset exists, it must have `allowAddPriceFeed` enabled. If no current ruleset exists (`ruleset.id == 0`),
-    /// the call is allowed unconditionally — this is the symmetric counterpart to `setTokenFor`, which mirrors the
-    /// gap-state allowance so projects can configure prerequisites before their first ruleset activates.
+    /// the call is allowed during the pre-launch or gap state unless `JBSealedFlags.ALLOW_ADD_PRICE_FEED` is sealed.
     /// @param projectId The ID of the project to add the feed for.
     /// @param pricingCurrency The currency the feed's output price is in terms of.
     /// @param unitCurrency The currency the feed prices.
@@ -239,10 +263,12 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
 
         JBRuleset memory ruleset = _currentRulesetOf(projectId);
 
-        // When a current ruleset exists, it must allow adding price feeds. If no current ruleset exists
-        // (`ruleset.id == 0`), the call is allowed unconditionally so projects can register feeds during the
-        // pre-launch or gap state — matching the gap-state semantics of `setTokenFor`.
-        if (ruleset.id != 0 && !ruleset.allowAddPriceFeed()) {
+        // When a current ruleset exists, it must allow adding price feeds. When no current ruleset exists
+        // (`ruleset.id == 0`), adding price feeds is allowed during the pre-launch or gap state unless permanently
+        // sealed.
+        if (ruleset.id != 0
+                ? !ruleset.allowAddPriceFeed()
+                : (RULESETS.sealedFlagsOf(projectId) & JBSealedFlags.ALLOW_ADD_PRICE_FEED) != 0) {
             revert JBController_AddingPriceFeedNotAllowed(projectId);
         }
 
@@ -629,11 +655,13 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
             alsoGrantAccessIf: senderIsTerminalOrDataHook || senderHasDataHookMintPermission
         });
 
-        // If the message sender is not the project's terminal or data hook, the ruleset must have `allowOwnerMinting`
-        // set to `true`.
+        // If the message sender is not a terminal or authorized by the data hook, owner minting must not be sealed
+        // and, when a current ruleset exists, must be enabled in that ruleset.
         if (
-            ruleset.id != 0 && !ruleset.allowOwnerMinting() && !senderIsTerminalOrDataHook
-                && !senderHasDataHookMintPermission
+            !senderIsTerminalOrDataHook && !senderHasDataHookMintPermission
+                && (ruleset.id != 0
+                        ? !ruleset.allowOwnerMinting()
+                        : (RULESETS.sealedFlagsOf(projectId) & JBSealedFlags.ALLOW_OWNER_MINTING) != 0)
         ) {
             revert JBController_MintNotAllowedAndNotTerminalOrHook({caller: sender});
         }
@@ -700,6 +728,77 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
         rulesetId = _queueRulesets({projectId: projectId, rulesetConfigurations: rulesetConfigurations});
 
         emit QueueRulesets({rulesetId: rulesetId, projectId: projectId, memo: memo, caller: _msgSender()});
+    }
+
+    /// @notice Permanently seals a project's price feed list for an exact currency pair so no feeds can be added or
+    /// modified for that direction.
+    /// @dev Strictly restricted to the project's owner; delegated operators (including `ROOT`) cannot call this.
+    /// @param projectId The ID of the project to seal the price feed pair for.
+    /// @param pricingCurrency The currency that the feed's returned price is denominated in.
+    /// @param unitCurrency The currency whose unit is priced by the feed.
+    function sealPriceFeedFor(uint256 projectId, uint256 pricingCurrency, uint256 unitCurrency) external override {
+        // Restrict irreversible seals strictly to the project NFT owner, excluding delegated operators.
+        _requireProjectOwner(projectId);
+
+        // Forward to the price registry to permanently freeze the exact pair.
+        PRICES.sealPriceFeedFor({projectId: projectId, pricingCurrency: pricingCurrency, unitCurrency: unitCurrency});
+    }
+
+    /// @notice Permanently seals selected project commitments across `JBRulesets`, `JBDirectory`, and `JBPrices` in one
+    /// transaction.
+    /// @dev Strictly restricted to the project's owner; delegated operators (including `ROOT`) cannot call this. Each
+    /// requested seal is one-way and irreversible. Sealing any controller-enforced ruleset flag requires the project's
+    /// controller to already be sealed in `JBDirectory` or to be sealed in the same call (`sealController = true`),
+    /// preventing a future controller swap from bypassing those seals. Sealing `JBSealedFlags.ALLOW_SET_TERMINALS`
+    /// requires the project's terminals to already be sealed in `JBDirectory` or to be sealed in the same call
+    /// (`sealTerminals = true`), preventing controller-mediated or post-migration terminal changes from bypassing the
+    /// seal.
+    /// @param projectId The ID of the project to seal commitments for.
+    /// @param rulesetFlagsMask The bitwise OR of `JBSealedFlags` constants to seal in `JBRulesets`, or 0 to skip.
+    /// @param sealController Whether to permanently seal controller changes in `JBDirectory`.
+    /// @param sealTerminals Whether to permanently seal terminal list changes in `JBDirectory`.
+    /// @param optOutDefaultPriceFeeds Whether to permanently opt out of protocol default price feeds in `JBPrices`.
+    function sealProjectOf(
+        uint256 projectId,
+        uint256 rulesetFlagsMask,
+        bool sealController,
+        bool sealTerminals,
+        bool optOutDefaultPriceFeeds
+    )
+        external
+        override
+    {
+        // Restrict irreversible seals strictly to the project NFT owner, excluding delegated operators.
+        _requireProjectOwner(projectId);
+
+        // Controller-enforced seals are only permanent if the project cannot migrate to a different controller.
+        if (
+            (rulesetFlagsMask & _CONTROLLER_ENFORCED_SEAL_MASK) != 0 && !sealController
+                && !DIRECTORY.setControllerSealedOf(projectId)
+        ) {
+            revert JBController_ControllerMustBeSealed(projectId);
+        }
+
+        // Sealing `ALLOW_SET_TERMINALS` is only permanent if `JBDirectory.setTerminalsSealedOf` is also sealed,
+        // closing both controller-migration and raw-controller (`launchRulesetsFor`) bypasses.
+        if (
+            (rulesetFlagsMask & JBSealedFlags.ALLOW_SET_TERMINALS) != 0 && !sealTerminals
+                && !DIRECTORY.setTerminalsSealedOf(projectId)
+        ) {
+            revert JBController_TerminalsMustBeSealed(projectId);
+        }
+
+        // Seal ruleset metadata flags and/or ruleset queueing when requested.
+        if (rulesetFlagsMask != 0) RULESETS.sealFlagsOf({projectId: projectId, mask: rulesetFlagsMask});
+
+        // Seal controller changes directly in the directory when requested.
+        if (sealController) DIRECTORY.sealControllerOf(projectId);
+
+        // Seal terminal list changes directly in the directory when requested.
+        if (sealTerminals) DIRECTORY.sealTerminalsOf(projectId);
+
+        // Permanently opt out of protocol default price feeds when requested.
+        if (optOutDefaultPriceFeeds) PRICES.optOutDefaultPriceFeedsFor(projectId);
     }
 
     /// @notice Mints and distributes all pending reserved tokens to the project's reserved token split recipients.
@@ -1407,6 +1506,19 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
     /// @return The owner of the project.
     function _ownerOf(uint256 projectId) internal view returns (address) {
         return PROJECTS.ownerOf(projectId);
+    }
+
+    /// @notice Reverts unless `_msgSender()` is the project's NFT owner.
+    /// @dev Excludes delegated operators (including `ROOT`) so irreversible project seals require direct owner
+    /// authorization.
+    /// @param projectId The ID of the project to check ownership for.
+    function _requireProjectOwner(uint256 projectId) internal view {
+        address sender = _msgSender();
+        address owner = _ownerOf(projectId);
+
+        if (sender != owner) {
+            revert JBController_OnlyProjectOwner({projectId: projectId, caller: sender, owner: owner});
+        }
     }
 
     /// @notice The project's upcoming ruleset.

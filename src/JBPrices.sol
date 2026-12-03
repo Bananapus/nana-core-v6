@@ -23,11 +23,19 @@ contract JBPrices is JBControlled, JBPermissioned, ERC2771Context, Ownable, IJBP
     // --------------------------- custom errors ------------------------- //
     //*********************************************************************//
 
+    /// @notice Thrown when a caller other than the project's owner or controller attempts to permanently seal price
+    /// feed settings.
+    error JBPrices_OnlyProjectOwnerOrController(uint256 projectId, address caller);
+
     /// @notice Thrown when adding a price feed that is already registered for the same currency pair.
     error JBPrices_PriceFeedAlreadyAdded(IJBPriceFeed feed);
 
     /// @notice Thrown when no configured price feed can be found for the requested currency pair.
     error JBPrices_PriceFeedNotFound(uint256 projectId, uint256 pricingCurrency, uint256 unitCurrency);
+
+    /// @notice Thrown when attempting to modify a price feed list for an exact currency pair that has been permanently
+    /// sealed.
+    error JBPrices_PriceFeedSealed(uint256 projectId, uint256 pricingCurrency, uint256 unitCurrency);
 
     /// @notice Thrown when the provided price feed is the zero address.
     error JBPrices_ZeroPriceFeed();
@@ -51,6 +59,28 @@ contract JBPrices is JBControlled, JBPermissioned, ERC2771Context, Ownable, IJBP
 
     /// @notice Mints ERC-721s that represent project ownership and transfers.
     IJBProjects public immutable override PROJECTS;
+
+    //*********************************************************************//
+    // --------------------- public stored properties -------------------- //
+    //*********************************************************************//
+
+    /// @notice Whether a project has permanently opted out of falling back to protocol default price feeds
+    /// (`DEFAULT_PROJECT_ID`).
+    /// @dev One-way flag enforced during `pricePerUnitOf` lookup. Once enabled, only the project's own configured
+    /// feeds are consulted.
+    /// @custom:param projectId The ID of the project to check.
+    mapping(uint256 projectId => bool) public override defaultPriceFeedsOptedOutOf;
+
+    /// @notice Whether an exact currency pair's price feed list is permanently sealed against modification.
+    /// @dev One-way flag per exact `(projectId, pricingCurrency, unitCurrency)` direction. Once set, no feeds may be
+    /// added or removed for that direction. Projects sealing against inverse-direction additions should seal both
+    /// `(pricingCurrency, unitCurrency)` and `(unitCurrency, pricingCurrency)`.
+    /// @custom:param projectId The ID of the project the seal applies to. Project ID 0 stores protocol defaults.
+    /// @custom:param pricingCurrency The currency that the feed's returned price is denominated in.
+    /// @custom:param unitCurrency The currency whose unit is priced by the feed.
+    mapping(uint256 projectId => mapping(uint256 pricingCurrency => mapping(uint256 unitCurrency => bool)))
+        public
+        override priceFeedSealedOf;
 
     //*********************************************************************//
     // -------------------- internal stored properties ------------------- //
@@ -125,6 +155,13 @@ contract JBPrices is JBControlled, JBPermissioned, ERC2771Context, Ownable, IJBP
 
         if (feed == IJBPriceFeed(address(0))) revert JBPrices_ZeroPriceFeed();
 
+        // Enforce the one-way seal for this exact currency pair before modifying its feed list.
+        if (priceFeedSealedOf[projectId][pricingCurrency][unitCurrency]) {
+            revert JBPrices_PriceFeedSealed({
+                projectId: projectId, pricingCurrency: pricingCurrency, unitCurrency: unitCurrency
+            });
+        }
+
         // Only exact-direction duplicates are rejected. Opposite-direction feeds can coexist and are used when deriving
         // inverse prices.
         _requireNewPriceFeed({
@@ -140,6 +177,47 @@ contract JBPrices is JBControlled, JBPermissioned, ERC2771Context, Ownable, IJBP
             unitCurrency: unitCurrency,
             feed: feed,
             caller: _msgSender()
+        });
+    }
+
+    /// @notice Permanently opts a project out of falling back to protocol default price feeds (`DEFAULT_PROJECT_ID`).
+    /// @dev Restricted strictly to the project's owner or current controller so no delegated operator (including
+    /// `ROOT`) can irreversibly disable default feed fallback.
+    /// @param projectId The ID of the project to opt out.
+    function optOutDefaultPriceFeedsFor(uint256 projectId) external override {
+        // Restrict irreversible opt-out to the project owner or its current controller.
+        _requireProjectOwnerOrController(projectId);
+
+        // Permanently disable fallback to project 0's shared default feeds for this project.
+        defaultPriceFeedsOptedOutOf[projectId] = true;
+
+        emit OptOutDefaultPriceFeeds({projectId: projectId, caller: _msgSender()});
+    }
+
+    /// @notice Permanently seals a project's price feed list for an exact currency pair so no feeds can be added or
+    /// modified for that direction.
+    /// @dev Project ID 0 stores protocol defaults and can only be sealed by this contract's owner. Non-zero project
+    /// IDs can only be sealed by the project's owner or current controller so no delegated operator (including `ROOT`)
+    /// can irreversibly freeze feed configuration. Sealing applies to the exact `(pricingCurrency, unitCurrency)`
+    /// direction; seal the inverse pair as well to freeze both directions.
+    /// @param projectId The ID of the project to seal the feed pair for, or 0 for protocol defaults.
+    /// @param pricingCurrency The currency that the feed's returned price is denominated in.
+    /// @param unitCurrency The currency whose unit is priced by the feed.
+    function sealPriceFeedFor(uint256 projectId, uint256 pricingCurrency, uint256 unitCurrency) external override {
+        // Project 0 defaults are governed by this contract's owner; project feeds by the project owner or controller.
+        projectId == DEFAULT_PROJECT_ID ? _checkOwner() : _requireProjectOwnerOrController(projectId);
+
+        if (pricingCurrency == 0) {
+            revert JBPrices_ZeroPricingCurrency({projectId: projectId, pricingCurrency: pricingCurrency});
+        }
+
+        if (unitCurrency == 0) revert JBPrices_ZeroUnitCurrency({projectId: projectId, unitCurrency: unitCurrency});
+
+        // Permanently freeze the feed list for this exact currency pair.
+        priceFeedSealedOf[projectId][pricingCurrency][unitCurrency] = true;
+
+        emit SealPriceFeed({
+            projectId: projectId, pricingCurrency: pricingCurrency, unitCurrency: unitCurrency, caller: _msgSender()
         });
     }
 
@@ -215,10 +293,11 @@ contract JBPrices is JBControlled, JBPermissioned, ERC2771Context, Ownable, IJBP
     //*********************************************************************//
 
     /// @notice Returns the price of one `unitCurrency` unit denominated in `pricingCurrency`.
-    /// @dev Lookup order is project direct feeds, project inverse feeds, default direct feeds, then default inverse
-    /// feeds. Each feed list is tried in registration order, skipping feeds that revert or return zero. Reverts with
-    /// `JBPrices_PriceFeedNotFound` if no configured feed in that lookup path returns a non-zero price.
-    /// @param projectId The ID of the project to check first. Project ID 0 feeds are used as defaults.
+    /// @dev Lookup order is project direct feeds, project inverse feeds, then (unless `defaultPriceFeedsOptedOutOf` is
+    /// set for `projectId`) default direct feeds and default inverse feeds. Each feed list is tried in registration
+    /// order, skipping feeds that revert or return zero. Reverts with `JBPrices_PriceFeedNotFound` if no configured
+    /// feed in that lookup path returns a non-zero price.
+    /// @param projectId The ID of the project to check first. Project ID 0 feeds are used as defaults unless opted out.
     /// @param pricingCurrency The currency that the returned price is denominated in.
     /// @param unitCurrency The currency whose unit is being priced.
     /// @param decimals The number of decimals the returned fixed point price should use.
@@ -245,8 +324,8 @@ contract JBPrices is JBControlled, JBPermissioned, ERC2771Context, Ownable, IJBP
         });
         if (found) return price;
 
-        if (projectId != DEFAULT_PROJECT_ID) {
-            // Project 0 feeds are the shared defaults. Avoid checking them twice when project ID 0 was requested.
+        // Fall back to project 0's shared defaults unless this project opted out or project 0 itself was requested.
+        if (projectId != DEFAULT_PROJECT_ID && !defaultPriceFeedsOptedOutOf[projectId]) {
             (price, found) = _pricePerUnitOf({
                 projectId: DEFAULT_PROJECT_ID,
                 pricingCurrency: pricingCurrency,
@@ -288,6 +367,20 @@ contract JBPrices is JBControlled, JBPermissioned, ERC2771Context, Ownable, IJBP
             unchecked {
                 ++i;
             }
+        }
+    }
+
+    /// @notice Reverts unless the caller is the project's owner (via `_msgSender()`) or its currently registered
+    /// controller (via `msg.sender`).
+    /// @dev Excludes delegated operators (including `ROOT`) so irreversible seals cannot be triggered by operators.
+    /// @param projectId The ID of the project to authorize against.
+    function _requireProjectOwnerOrController(uint256 projectId) internal view {
+        address controller = address(DIRECTORY.controllerOf(projectId));
+        address sender = _msgSender();
+
+        // Guard against an unset zero controller matching a zero sender, then check project NFT ownership.
+        if ((controller == address(0) || msg.sender != controller) && sender != PROJECTS.ownerOf(projectId)) {
+            revert JBPrices_OnlyProjectOwnerOrController({projectId: projectId, caller: sender});
         }
     }
 

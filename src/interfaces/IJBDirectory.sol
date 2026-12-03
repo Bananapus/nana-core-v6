@@ -16,6 +16,16 @@ interface IJBDirectory {
     /// @param caller The address that added the terminal.
     event AddTerminal(uint256 indexed projectId, IJBTerminal indexed terminal, address caller);
 
+    /// @notice Changing a project's controller was permanently sealed.
+    /// @param projectId The ID of the project whose controller was sealed.
+    /// @param caller The address that sealed the controller.
+    event SealController(uint256 indexed projectId, address caller);
+
+    /// @notice Changing or adding a project's terminals was permanently sealed.
+    /// @param projectId The ID of the project whose terminals were sealed.
+    /// @param caller The address that sealed the terminals.
+    event SealTerminals(uint256 indexed projectId, address caller);
+
     /// @notice A project's controller was set.
     /// @param projectId The ID of the project whose controller was set.
     /// @param controller The controller that was set.
@@ -68,10 +78,28 @@ interface IJBDirectory {
     /// @return The primary terminal for the project's token.
     function primaryTerminalOf(uint256 projectId, address token) external view returns (IJBTerminal);
 
+    /// @notice Returns whether changing a project's controller is permanently sealed.
+    /// @param projectId The ID of the project to check.
+    /// @return A flag indicating whether setting the controller is permanently sealed.
+    function setControllerSealedOf(uint256 projectId) external view returns (bool);
+
+    /// @notice Returns whether changing or adding a project's terminals is permanently sealed.
+    /// @param projectId The ID of the project to check.
+    /// @return A flag indicating whether setting terminals is permanently sealed.
+    function setTerminalsSealedOf(uint256 projectId) external view returns (bool);
+
     /// @notice Returns a project's terminals.
     /// @param projectId The ID of the project to get the terminals of.
     /// @return The project's terminals.
     function terminalsOf(uint256 projectId) external view returns (IJBTerminal[] memory);
+
+    /// @notice Permanently seals a project's controller so it can never be changed again.
+    /// @param projectId The ID of the project whose controller should be sealed.
+    function sealControllerOf(uint256 projectId) external;
+
+    /// @notice Permanently seals a project's terminal list so terminals can never be replaced or added again.
+    /// @param projectId The ID of the project whose terminals should be sealed.
+    function sealTerminalsOf(uint256 projectId) external;
 
     /// @notice Sets a project's controller.
     /// @param projectId The ID of the project to set the controller of.

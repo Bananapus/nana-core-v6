@@ -359,6 +359,31 @@ interface IJBController is IERC165, IJBProjectUriRegistry, IJBDirectoryAccessCon
         external
         returns (uint256 rulesetId);
 
+    /// @notice Permanently seals a project's price feed list for an exact currency pair.
+    /// @param projectId The ID of the project to seal the price feed pair for.
+    /// @param pricingCurrency The currency that the feed's returned price is denominated in.
+    /// @param unitCurrency The currency whose unit is priced by the feed.
+    function sealPriceFeedFor(uint256 projectId, uint256 pricingCurrency, uint256 unitCurrency) external;
+
+    /// @notice Permanently seals selected project commitments across `JBRulesets`, `JBDirectory`, and `JBPrices`.
+    /// @dev Sealing any controller-enforced ruleset flag requires the project's controller to already be sealed in
+    /// `JBDirectory` or to be sealed in the same call (`sealController = true`). Sealing
+    /// `JBSealedFlags.ALLOW_SET_TERMINALS` requires the project's terminals to already be sealed in `JBDirectory` or
+    /// to be sealed in the same call (`sealTerminals = true`).
+    /// @param projectId The ID of the project to seal commitments for.
+    /// @param rulesetFlagsMask The bitwise OR of `JBSealedFlags` constants to seal in `JBRulesets`, or 0 to skip.
+    /// @param sealController Whether to permanently seal controller changes in `JBDirectory`.
+    /// @param sealTerminals Whether to permanently seal terminal list changes in `JBDirectory`.
+    /// @param optOutDefaultPriceFeeds Whether to permanently opt out of protocol default price feeds in `JBPrices`.
+    function sealProjectOf(
+        uint256 projectId,
+        uint256 rulesetFlagsMask,
+        bool sealController,
+        bool sealTerminals,
+        bool optOutDefaultPriceFeeds
+    )
+        external;
+
     /// @notice Sends a project's pending reserved tokens to its reserved token splits.
     /// @param projectId The ID of the project to send reserved tokens for.
     /// @return The amount of reserved tokens minted and sent.

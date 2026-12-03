@@ -40,6 +40,13 @@ interface IJBRulesets {
         address caller
     );
 
+    /// @notice One or more ruleset flags were permanently sealed for a project.
+    /// @param projectId The ID of the project whose flags were sealed.
+    /// @param mask The bitmask of flags passed to `sealFlagsOf`.
+    /// @param sealedFlags The project's resulting cumulative sealed flags bitmap.
+    /// @param caller The address that sealed the flags.
+    event SealFlags(uint256 indexed projectId, uint256 mask, uint256 sealedFlags, address caller);
+
     /// @notice A ruleset's weight cache was updated.
     /// @param projectId The ID of the project whose weight cache was updated.
     /// @param weight The cached weight value.
@@ -128,6 +135,11 @@ interface IJBRulesets {
     /// @return The latest ruleset ID.
     function latestRulesetIdOf(uint256 projectId) external view returns (uint256);
 
+    /// @notice Returns the one-way bitmap of permanently sealed ruleset flags for a project.
+    /// @param projectId The ID of the project to get the sealed flags of.
+    /// @return The project's sealed flags bitmap.
+    function sealedFlagsOf(uint256 projectId) external view returns (uint256);
+
     /// @notice Returns the upcoming ruleset for a project.
     /// @param projectId The ID of the project to get the upcoming ruleset of.
     /// @return ruleset The upcoming ruleset.
@@ -172,6 +184,11 @@ interface IJBRulesets {
     )
         external
         returns (JBRuleset memory ruleset);
+
+    /// @notice Permanently seals one or more ruleset flags for a project.
+    /// @param projectId The ID of the project to seal flags for.
+    /// @param mask The bitwise OR of `JBSealedFlags` constants to seal.
+    function sealFlagsOf(uint256 projectId, uint256 mask) external;
 
     /// @notice Updates the weight cache for a specific ruleset to allow efficient weight derivation over many cycles.
     /// @param projectId The ID of the project to update the weight cache for.

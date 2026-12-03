@@ -29,10 +29,15 @@ contract JBDirectory is JBPermissioned, Ownable, IJBDirectory {
     /// @notice Thrown when the project ID is greater than the number of existing projects.
     error JBDirectory_InvalidProjectIdInDirectory(uint256 projectId, uint256 limit);
 
-    /// @notice Thrown when the project's current controller does not allow setting a new controller.
+    /// @notice Thrown when a caller other than the project's owner or controller attempts to seal directory settings.
+    error JBDirectory_OnlyProjectOwnerOrController(uint256 projectId, address caller);
+
+    /// @notice Thrown when the project's current controller does not allow setting a new controller or controller
+    /// changes have been permanently sealed.
     error JBDirectory_SetControllerNotAllowed(uint256 projectId);
 
-    /// @notice Thrown when the project's current controller does not allow setting terminals.
+    /// @notice Thrown when the project's current controller does not allow setting terminals or terminal changes have
+    /// been permanently sealed.
     error JBDirectory_SetTerminalsNotAllowed(uint256 projectId);
 
     /// @notice Thrown when the terminal being set as primary does not accept the given token.
@@ -57,6 +62,16 @@ contract JBDirectory is JBPermissioned, Ownable, IJBDirectory {
     /// @dev These addresses/contracts have been vetted by this contract's owner.
     /// @custom:param addr The address to check.
     mapping(address addr => bool) public override isAllowedToSetFirstController;
+
+    /// @notice Whether changing a project's controller has been permanently sealed.
+    /// @dev One-way flag enforced directly in `JBDirectory`, independent of controller access control hooks.
+    /// @custom:param projectId The ID of the project to check.
+    mapping(uint256 projectId => bool) public override setControllerSealedOf;
+
+    /// @notice Whether replacing or adding a project's terminals has been permanently sealed.
+    /// @dev One-way flag enforced directly in `JBDirectory`, independent of controller access control hooks.
+    /// @custom:param projectId The ID of the project to check.
+    mapping(uint256 projectId => bool) public override setTerminalsSealedOf;
 
     //*********************************************************************//
     // --------------------- internal stored properties ------------------ //
@@ -93,6 +108,35 @@ contract JBDirectory is JBPermissioned, Ownable, IJBDirectory {
     // ---------------------- external transactions ---------------------- //
     //*********************************************************************//
 
+    /// @notice Permanently seals a project's controller so `setControllerOf` can never succeed again.
+    /// @dev Restricted strictly to the project's owner or current controller so no delegated operator (including
+    /// `ROOT`) can irreversibly lock the project.
+    /// @param projectId The ID of the project whose controller should be sealed.
+    function sealControllerOf(uint256 projectId) external override {
+        // Restrict irreversible seals to the project owner or its current controller.
+        _requireOwnerOrController(projectId);
+
+        // Permanently block future controller changes in the directory singleton.
+        setControllerSealedOf[projectId] = true;
+
+        emit SealController({projectId: projectId, caller: _msgSender()});
+    }
+
+    /// @notice Permanently seals a project's terminal list so `setTerminalsOf` and implicit terminal additions in
+    /// `setPrimaryTerminalOf` can never mutate the terminal list again.
+    /// @dev Restricted strictly to the project's owner or current controller so no delegated operator (including
+    /// `ROOT`) can irreversibly lock the project.
+    /// @param projectId The ID of the project whose terminals should be sealed.
+    function sealTerminalsOf(uint256 projectId) external override {
+        // Restrict irreversible seals to the project owner or its current controller.
+        _requireOwnerOrController(projectId);
+
+        // Permanently block future terminal replacements or additions in the directory singleton.
+        setTerminalsSealedOf[projectId] = true;
+
+        emit SealTerminals({projectId: projectId, caller: _msgSender()});
+    }
+
     /// @notice Assign a new controller to a project. The controller dictates how the project's terminals interact with
     /// its tokens and rulesets. If the project already has a controller, this triggers a full migration lifecycle
     /// (`beforeReceiveMigrationFrom` → `migrate` → state update → `afterReceiveMigrationFrom`).
@@ -115,6 +159,11 @@ contract JBDirectory is JBPermissioned, Ownable, IJBDirectory {
 
         // The project must exist.
         if (projectId > PROJECTS.count()) revert JBDirectory_InvalidProjectIdInDirectory(projectId, PROJECTS.count());
+
+        // Enforce the one-way controller seal directly in the directory, regardless of controller implementation.
+        if (setControllerSealedOf[projectId]) {
+            revert JBDirectory_SetControllerNotAllowed({projectId: projectId});
+        }
 
         // Get a reference to a flag indicating whether the project is allowed to set its controller.
         // Setting the controller is allowed if the project doesn't have a controller,
@@ -143,6 +192,12 @@ contract JBDirectory is JBPermissioned, Ownable, IJBDirectory {
                 && currentController.supportsInterface(type(IJBMigratable).interfaceId)
         ) {
             IJBMigratable(address(currentController)).migrate({projectId: projectId, to: controller});
+        }
+
+        // Re-check the controller seal after external migration callbacks in case either callback sealed the
+        // controller during the handoff.
+        if (setControllerSealedOf[projectId]) {
+            revert JBDirectory_SetControllerNotAllowed({projectId: projectId});
         }
 
         // Set the new controller after migration completes.
@@ -226,6 +281,11 @@ contract JBDirectory is JBPermissioned, Ownable, IJBDirectory {
             permissionId: JBPermissionIds.SET_TERMINALS,
             alsoGrantAccessIf: msg.sender == address(controller)
         });
+
+        // Enforce the one-way terminals seal directly in the directory, even when called by the controller.
+        if (setTerminalsSealedOf[projectId]) {
+            revert JBDirectory_SetTerminalsNotAllowed({projectId: projectId});
+        }
 
         // Get a reference to the flag indicating whether the project is allowed to set its terminals.
         bool allowSetTerminals = !controller.supportsInterface(type(IJBDirectoryAccessControl).interfaceId)
@@ -349,6 +409,11 @@ contract JBDirectory is JBPermissioned, Ownable, IJBDirectory {
         // Ensure that the terminal has not already been added.
         if (isTerminalOf({projectId: projectId, terminal: terminal})) return;
 
+        // Enforce the one-way terminals seal directly in the directory before adding a new terminal.
+        if (setTerminalsSealedOf[projectId]) {
+            revert JBDirectory_SetTerminalsNotAllowed({projectId: projectId});
+        }
+
         // Keep a reference to the current controller.
         IERC165 controller = controllerOf[projectId];
 
@@ -365,5 +430,23 @@ contract JBDirectory is JBPermissioned, Ownable, IJBDirectory {
         _terminalsOf[projectId].push(terminal);
 
         emit AddTerminal({projectId: projectId, terminal: terminal, caller: msg.sender});
+    }
+
+    //*********************************************************************//
+    // -------------------------- internal views ------------------------- //
+    //*********************************************************************//
+
+    /// @notice Reverts unless the caller is the project's owner (via `_msgSender()`) or its currently registered
+    /// controller (via `msg.sender`).
+    /// @dev Excludes delegated operators (including `ROOT`) so irreversible seals cannot be triggered by operators.
+    /// @param projectId The ID of the project to authorize against.
+    function _requireOwnerOrController(uint256 projectId) internal view {
+        address controller = address(controllerOf[projectId]);
+        address sender = _msgSender();
+
+        // Guard against an unset zero controller matching a zero sender, then check project NFT ownership.
+        if ((controller == address(0) || msg.sender != controller) && sender != PROJECTS.ownerOf(projectId)) {
+            revert JBDirectory_OnlyProjectOwnerOrController({projectId: projectId, caller: sender});
+        }
     }
 }

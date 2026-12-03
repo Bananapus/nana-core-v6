@@ -9,6 +9,7 @@ import {IJBDirectory} from "./interfaces/IJBDirectory.sol";
 import {IJBRulesetApprovalHook} from "./interfaces/IJBRulesetApprovalHook.sol";
 import {IJBRulesets} from "./interfaces/IJBRulesets.sol";
 import {JBConstants} from "./libraries/JBConstants.sol";
+import {JBSealedFlags} from "./libraries/JBSealedFlags.sol";
 import {JBRuleset} from "./structs/JBRuleset.sol";
 import {JBRulesetWeightCache} from "./structs/JBRulesetWeightCache.sol";
 
@@ -35,11 +36,21 @@ contract JBRulesets is JBControlled, IJBRulesets {
     /// @notice Thrown when the ruleset's start plus duration exceeds the uint48 maximum.
     error JBRulesets_InvalidRulesetEndTime(uint256 timestamp, uint256 limit);
 
+    /// @notice Thrown when `sealFlagsOf` receives bits outside `JBSealedFlags.VALID_MASK`, so undefined bits cannot be
+    /// permanently written into storage.
+    error JBRulesets_InvalidSealMask(uint256 mask);
+
     /// @notice Thrown when the ruleset weight exceeds the uint112 maximum.
     error JBRulesets_InvalidWeight(uint256 weight, uint256 limit);
 
     /// @notice Thrown when the weight cut percent exceeds 100%.
     error JBRulesets_InvalidWeightCutPercent(uint256 percent);
+
+    /// @notice Thrown when queueing a new ruleset for a project whose `JBSealedFlags.QUEUE_RULESETS` seal is active.
+    error JBRulesets_RulesetQueueSealed(uint256 projectId);
+
+    /// @notice Thrown when a queued ruleset's metadata enables one or more flags that have been permanently sealed.
+    error JBRulesets_SealedFlagEnabled(uint256 projectId, uint256 conflictingFlags);
 
     /// @notice Thrown when too many weight-cut iterations remain and the weight cache must be populated first.
     error JBRulesets_WeightCacheRequired(uint256 projectId);
@@ -62,6 +73,14 @@ contract JBRulesets is JBControlled, IJBRulesets {
     /// @custom:param projectId The ID of the project to get the latest ruleset ID of.
     /// @return latestRulesetIdOf The `rulesetId` of the project's latest ruleset.
     mapping(uint256 projectId => uint256) public override latestRulesetIdOf;
+
+    /// @notice The one-way bitmap of permanently sealed ruleset flags for a project.
+    /// @dev Bits are OR-only and can never be cleared once set. Bits 68 through 76 match the corresponding metadata
+    /// flag positions in `JBRulesetMetadataResolver` and are masked to zero on effective ruleset reads (while approval
+    /// hooks receive raw stored metadata); bit 0 (`JBSealedFlags.QUEUE_RULESETS`) permanently blocks queueing new
+    /// rulesets.
+    /// @custom:param projectId The ID of the project to get the sealed flags of.
+    mapping(uint256 projectId => uint256) public override sealedFlagsOf;
 
     //*********************************************************************//
     // --------------------- internal stored properties ------------------- //
@@ -132,6 +151,9 @@ contract JBRulesets is JBControlled, IJBRulesets {
         onlyControllerOf(projectId)
         returns (JBRuleset memory)
     {
+        // Enforce one-way seals before queuing a new ruleset.
+        _enforceSealsForQueue({projectId: projectId, metadata: metadata});
+
         // Duration must fit in a uint32.
         if (duration > type(uint32).max) revert JBRulesets_InvalidRulesetDuration(duration, type(uint32).max);
 
@@ -214,8 +236,27 @@ contract JBRulesets is JBControlled, IJBRulesets {
             caller: msg.sender
         });
 
-        // Return the struct for the new ruleset's ID, with metadata.
-        return _getStructFor({projectId: projectId, rulesetId: rulesetId, withMetadata: true});
+        // Return the struct for the new ruleset's ID, with effective metadata.
+        JBRuleset memory ruleset = _getStructFor({projectId: projectId, rulesetId: rulesetId, withMetadata: true});
+        ruleset.metadata = _applySealedMetadataMask({projectId: projectId, metadata: ruleset.metadata});
+        return ruleset;
+    }
+
+    /// @notice Permanently seals one or more ruleset flags for a project.
+    /// @dev Only the project's current controller can call this. Sealed bits are OR-ed into `sealedFlagsOf` and can
+    /// never be cleared. Sealing a metadata flag bit immediately clears it on all ruleset reads and blocks future
+    /// rulesets from enabling it; sealing `JBSealedFlags.QUEUE_RULESETS` permanently blocks queueing new rulesets.
+    /// @param projectId The ID of the project to seal flags for.
+    /// @param mask The bitwise OR of `JBSealedFlags` constants to seal.
+    function sealFlagsOf(uint256 projectId, uint256 mask) external override onlyControllerOf(projectId) {
+        // Reject any bit outside the defined seal flags so undefined bits can never be permanently locked in storage.
+        if ((mask & ~JBSealedFlags.VALID_MASK) != 0) revert JBRulesets_InvalidSealMask(mask);
+
+        // Combine the new seal bits into the project's OR-only bitmap.
+        uint256 updated = sealedFlagsOf[projectId] | mask;
+        sealedFlagsOf[projectId] = updated;
+
+        emit SealFlags({projectId: projectId, mask: mask, sealedFlags: updated, caller: msg.sender});
     }
 
     /// @notice Cache the value of the ruleset weight for a specific ruleset.
@@ -330,6 +371,9 @@ contract JBRulesets is JBControlled, IJBRulesets {
 
         // Populate the array of rulesets to return.
         while (i < count) {
+            // Apply any permanently sealed metadata flags before returning the ruleset.
+            ruleset.metadata = _applySealedMetadataMask({projectId: projectId, metadata: ruleset.metadata});
+
             // Add the ruleset to the array.
             rulesets[i++] = ruleset;
 
@@ -352,7 +396,7 @@ contract JBRulesets is JBControlled, IJBRulesets {
         // Get a reference to the latest ruleset ID.
         uint256 rulesetId = latestRulesetIdOf[projectId];
 
-        // Resolve the struct for the latest ruleset, with metadata (forwarded to the external approval hook).
+        // Resolve the struct for the latest ruleset with raw stored metadata for the external approval hook.
         JBRuleset memory ruleset = _getStructFor({projectId: projectId, rulesetId: rulesetId, withMetadata: true});
 
         return _approvalStatusOf({projectId: projectId, ruleset: ruleset});
@@ -376,16 +420,16 @@ contract JBRulesets is JBControlled, IJBRulesets {
 
         // If a currently approvable ruleset exists...
         if (rulesetId != 0) {
-            // Resolve the struct for the currently approvable ruleset, with metadata (forwarded to external hooks
-            // and potentially returned).
+            // Resolve the struct with raw stored metadata for the external approval hook.
             ruleset = _getStructFor({projectId: projectId, rulesetId: rulesetId, withMetadata: true});
 
             // Get a reference to the approval status.
             JBApprovalStatus approvalStatus = _approvalStatusOf({projectId: projectId, ruleset: ruleset});
 
             // Check to see if this ruleset's approval hook is approved if it exists.
-            // If so, return it.
+            // If so, return it with effective metadata.
             if (approvalStatus == JBApprovalStatus.Approved || approvalStatus == JBApprovalStatus.Empty) {
+                ruleset.metadata = _applySealedMetadataMask({projectId: projectId, metadata: ruleset.metadata});
                 return ruleset;
             }
 
@@ -402,7 +446,7 @@ contract JBRulesets is JBControlled, IJBRulesets {
             // so use the latest ruleset ID.
             rulesetId = latestRulesetIdOf[projectId];
 
-            // Get the struct for the latest ID, with metadata (forwarded to external hooks and may be returned).
+            // Get the struct for the latest ID with raw stored metadata for external approval hooks.
             ruleset = _getStructFor({projectId: projectId, rulesetId: rulesetId, withMetadata: true});
 
             // Get a reference to the approval status.
@@ -422,7 +466,10 @@ contract JBRulesets is JBControlled, IJBRulesets {
         }
 
         // If the base has no duration, it's still the current one.
-        if (ruleset.duration == 0) return ruleset;
+        if (ruleset.duration == 0) {
+            ruleset.metadata = _applySealedMetadataMask({projectId: projectId, metadata: ruleset.metadata});
+            return ruleset;
+        }
 
         // Return a simulation of the current ruleset.
         return _simulateCycledRulesetBasedOn({projectId: projectId, baseRuleset: ruleset, allowMidRuleset: true});
@@ -442,6 +489,7 @@ contract JBRulesets is JBControlled, IJBRulesets {
         returns (JBRuleset memory ruleset)
     {
         ruleset = _getStructFor({projectId: projectId, rulesetId: rulesetId, withMetadata: true});
+        ruleset.metadata = _applySealedMetadataMask({projectId: projectId, metadata: ruleset.metadata});
     }
 
     /// @notice The latest ruleset queued for a project. Returns the ruleset's struct and its current approval status.
@@ -459,12 +507,14 @@ contract JBRulesets is JBControlled, IJBRulesets {
         // Get a reference to the latest ruleset's ID.
         uint256 rulesetId = latestRulesetIdOf[projectId];
 
-        // Resolve the struct for the latest ruleset, with metadata (forwarded to the external approval hook and
-        // returned).
+        // Resolve the struct for the latest ruleset with raw stored metadata for the external approval hook.
         ruleset = _getStructFor({projectId: projectId, rulesetId: rulesetId, withMetadata: true});
 
-        // Resolve the approval status.
+        // Resolve the approval status against the raw stored metadata.
         approvalStatus = _approvalStatusOf({projectId: projectId, ruleset: ruleset});
+
+        // Apply any permanently sealed metadata flags to the returned ruleset.
+        ruleset.metadata = _applySealedMetadataMask({projectId: projectId, metadata: ruleset.metadata});
     }
 
     /// @notice Returns the ruleset that will take effect after the current one ends. This could be an explicitly queued
@@ -485,25 +535,29 @@ contract JBRulesets is JBControlled, IJBRulesets {
         JBApprovalStatus approvalStatus;
 
         // If an upcoming approvable ruleset has been queued, and its approval status is Approved or ApprovalExpected,
-        // return its ruleset struct
+        // return its ruleset struct.
         if (upcomingApprovableRulesetId != 0) {
             ruleset = _getStructFor({projectId: projectId, rulesetId: upcomingApprovableRulesetId, withMetadata: true});
 
-            // Get a reference to the approval status.
+            // Get a reference to the approval status against the raw stored metadata.
             approvalStatus = _approvalStatusOf({projectId: projectId, ruleset: ruleset});
 
-            // If the approval hook is empty, expects approval, or has approved the ruleset, return it.
+            // If the approval hook is empty, expects approval, or has approved the ruleset, return it with effective
+            // metadata.
             if (
                 approvalStatus == JBApprovalStatus.Approved || approvalStatus == JBApprovalStatus.ApprovalExpected
                     || approvalStatus == JBApprovalStatus.Empty
-            ) return ruleset;
+            ) {
+                ruleset.metadata = _applySealedMetadataMask({projectId: projectId, metadata: ruleset.metadata});
+                return ruleset;
+            }
 
-            // Resolve the ruleset for the ruleset the upcoming approvable ruleset was based on, with metadata
-            // (used by `_simulateCycledRulesetBasedOn`).
+            // Resolve the ruleset for the ruleset the upcoming approvable ruleset was based on, with raw stored
+            // metadata (forwarded to external approval hooks and `_simulateCycledRulesetBasedOn`).
             ruleset = _getStructFor({projectId: projectId, rulesetId: ruleset.basedOnId, withMetadata: true});
         } else {
-            // Resolve the ruleset for the latest queued ruleset, with metadata (forwarded to external hooks and used
-            // by `_simulateCycledRulesetBasedOn`).
+            // Resolve the ruleset for the latest queued ruleset, with raw stored metadata (forwarded to external
+            // approval hooks and `_simulateCycledRulesetBasedOn`).
             ruleset = _getStructFor({projectId: projectId, rulesetId: latestRulesetIdOf[projectId], withMetadata: true});
 
             // If the latest ruleset starts in the future, it must start in the distant future
@@ -897,7 +951,19 @@ contract JBRulesets is JBControlled, IJBRulesets {
     // -------------------------- internal views ------------------------- //
     //*********************************************************************//
 
+    /// @notice Clears any permanently sealed metadata flag bits from packed ruleset metadata.
+    /// @param projectId The ID of the project whose sealed flags should be applied.
+    /// @param metadata The raw packed ruleset metadata.
+    /// @return The effective packed ruleset metadata with sealed flags cleared.
+    function _applySealedMetadataMask(uint256 projectId, uint256 metadata) internal view returns (uint256) {
+        if (metadata == 0) return 0;
+
+        uint256 sealedMetadataMask = sealedFlagsOf[projectId] & JBSealedFlags.METADATA_FLAGS_MASK;
+        return sealedMetadataMask != 0 ? metadata & ~sealedMetadataMask : metadata;
+    }
+
     /// @notice The approval status of a given ruleset for a given project ID.
+    /// @dev Callers must pass the raw stored `ruleset.metadata` so approval hooks inspect the exact queued ruleset.
     /// @param projectId The ID of the project the ruleset belongs to.
     /// @param ruleset The ruleset to get the approval status of.
     /// @return The approval status of the project.
@@ -962,9 +1028,29 @@ contract JBRulesets is JBControlled, IJBRulesets {
         return 0;
     }
 
-    /// @notice Unpack a ruleset's packed stored values into a struct.
+    /// @notice Reverts if queueing a ruleset or any of its metadata flags violates the project's one-way seals.
+    /// @param projectId The ID of the project to check seals for.
+    /// @param metadata The packed metadata of the ruleset being queued.
+    function _enforceSealsForQueue(uint256 projectId, uint256 metadata) internal view {
+        uint256 sealedFlags = sealedFlagsOf[projectId];
+
+        // Block all new rulesets if queueing itself has been permanently sealed.
+        if ((sealedFlags & JBSealedFlags.QUEUE_RULESETS) != 0) {
+            revert JBRulesets_RulesetQueueSealed(projectId);
+        }
+
+        // Reject any metadata flags that have been permanently sealed off for this project.
+        uint256 conflicting = metadata & (sealedFlags & JBSealedFlags.METADATA_FLAGS_MASK);
+        if (conflicting != 0) {
+            revert JBRulesets_SealedFlagEnabled({projectId: projectId, conflictingFlags: conflicting});
+        }
+    }
+
+    /// @notice Unpack a ruleset's packed stored values into a struct with raw stored metadata.
     /// @dev When `withMetadata` is false, one cold SLOAD (~2,100 gas) is skipped — use this for linked-list traversal
-    /// where only id, start, duration, basedOnId, etc. are needed.
+    /// where only id, start, duration, basedOnId, etc. are needed. Does not apply `_applySealedMetadataMask` so
+    /// internal approval hook checks receive the exact stored metadata; external read paths apply the seal mask before
+    /// returning.
     /// @param projectId The ID of the project the ruleset belongs to.
     /// @param rulesetId The ID of the ruleset to get the struct for.
     /// @param withMetadata Whether to load the packed metadata from storage.
@@ -1011,7 +1097,7 @@ contract JBRulesets is JBControlled, IJBRulesets {
         // forge-lint: disable-next-line(unsafe-typecast)
         ruleset.weightCutPercent = uint32(packedUserProperties >> 192);
 
-        // Load metadata only when needed — saves one cold SLOAD (~2,100 gas) for traversal-only paths.
+        // Load raw stored metadata only when needed — saves one cold SLOAD (~2,100 gas) for traversal-only paths.
         if (withMetadata) ruleset.metadata = _metadataOf[projectId][rulesetId];
     }
 
@@ -1077,7 +1163,7 @@ contract JBRulesets is JBControlled, IJBRulesets {
             ),
             weightCutPercent: baseRuleset.weightCutPercent,
             approvalHook: baseRuleset.approvalHook,
-            metadata: baseRuleset.metadata
+            metadata: _applySealedMetadataMask({projectId: projectId, metadata: baseRuleset.metadata})
         });
     }
 
