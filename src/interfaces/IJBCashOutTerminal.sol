@@ -5,6 +5,7 @@ import {IJBCashOutHook} from "./IJBCashOutHook.sol";
 import {IJBTerminal} from "./IJBTerminal.sol";
 import {JBAfterCashOutRecordedContext} from "../structs/JBAfterCashOutRecordedContext.sol";
 import {JBCashOutHookSpecification} from "../structs/JBCashOutHookSpecification.sol";
+import {JBCashOutSettlement} from "../structs/JBCashOutSettlement.sol";
 import {JBRuleset} from "../structs/JBRuleset.sol";
 
 /// @notice A terminal that can be cashed out from.
@@ -48,6 +49,8 @@ interface IJBCashOutTerminal is IJBTerminal {
     );
 
     /// @notice Simulates cashing out project tokens from this terminal without modifying state.
+    /// @dev Returns gross `reclaimAmount` before protocol fees. Use `previewCashOutSettlementFrom` for exact protocol
+    /// fee (`feeAmount`) and net beneficiary delivery (`deliveredOutput`).
     /// @param holder The address cashing out tokens.
     /// @param projectId The ID of the project cashing out tokens.
     /// @param cashOutCount The number of project tokens to cash out.
@@ -55,7 +58,8 @@ interface IJBCashOutTerminal is IJBTerminal {
     /// @param beneficiary The address that would receive the reclaimed tokens.
     /// @param metadata Extra data to send to the data hook and cash out hooks.
     /// @return ruleset The project's current ruleset.
-    /// @return reclaimAmount The amount of tokens that would be reclaimed from the project's surplus.
+    /// @return reclaimAmount The gross amount of terminal tokens that would be reclaimed from the project's surplus
+    /// before protocol fees.
     /// @return cashOutTaxRate The cash out tax rate that would be applied.
     /// @return hookSpecifications Any cash out hook specifications from the data hook.
     function previewCashOutFrom(
@@ -71,6 +75,35 @@ interface IJBCashOutTerminal is IJBTerminal {
         returns (
             JBRuleset memory ruleset,
             uint256 reclaimAmount,
+            uint256 cashOutTaxRate,
+            JBCashOutHookSpecification[] memory hookSpecifications
+        );
+
+    /// @notice Simulates cashing out project tokens from this terminal without modifying state and returns the full
+    /// settlement breakdown.
+    /// @param holder The address cashing out tokens.
+    /// @param projectId The ID of the project cashing out tokens.
+    /// @param cashOutCount The number of project tokens to cash out.
+    /// @param tokenToReclaim The token to reclaim from the project's surplus.
+    /// @param beneficiary The address that would receive the reclaimed tokens.
+    /// @param metadata Extra data to send to the data hook and cash out hooks.
+    /// @return ruleset The project's current ruleset.
+    /// @return settlement The full burn, pricing, gross reclaim, protocol fee, and net delivery breakdown.
+    /// @return cashOutTaxRate The cash out tax rate that would be applied.
+    /// @return hookSpecifications Any cash out hook specifications from the data hook.
+    function previewCashOutSettlementFrom(
+        address holder,
+        uint256 projectId,
+        uint256 cashOutCount,
+        address tokenToReclaim,
+        address payable beneficiary,
+        bytes calldata metadata
+    )
+        external
+        view
+        returns (
+            JBRuleset memory ruleset,
+            JBCashOutSettlement memory settlement,
             uint256 cashOutTaxRate,
             JBCashOutHookSpecification[] memory hookSpecifications
         );

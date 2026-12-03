@@ -7,6 +7,7 @@ import {IJBRulesets} from "./IJBRulesets.sol";
 import {IJBTerminal} from "./IJBTerminal.sol";
 import {JBAccountingContext} from "../structs/JBAccountingContext.sol";
 import {JBCashOutHookSpecification} from "../structs/JBCashOutHookSpecification.sol";
+import {JBCashOutSettlement} from "../structs/JBCashOutSettlement.sol";
 import {JBPayHookSpecification} from "../structs/JBPayHookSpecification.sol";
 import {JBRuleset} from "../structs/JBRuleset.sol";
 import {JBTokenAmount} from "../structs/JBTokenAmount.sol";
@@ -171,6 +172,37 @@ interface IJBTerminalStore {
         returns (
             JBRuleset memory ruleset,
             uint256 reclaimAmount,
+            uint256 cashOutTaxRate,
+            JBCashOutHookSpecification[] memory hookSpecifications
+        );
+
+    /// @notice Simulates a cash out without modifying state and returns the store-level settlement breakdown.
+    /// @param terminal The terminal to simulate the cash out from.
+    /// @param holder The address cashing out.
+    /// @param projectId The ID of the project to cash out from.
+    /// @param cashOutCount The number of project tokens to cash out.
+    /// @param tokenToReclaim The token to reclaim.
+    /// @param beneficiaryIsFeeless Whether the cash out's beneficiary is a feeless address.
+    /// @param metadata Extra data to pass along to the data hook.
+    /// @return ruleset The project's current ruleset.
+    /// @return settlement The cash-out settlement breakdown with `tokensToBurn`, `effectivePricingCount`,
+    /// `effectiveSupply`, and gross `reclaimAmount` populated.
+    /// @return cashOutTaxRate The cash out tax rate that would be applied.
+    /// @return hookSpecifications Any cash out hook specifications from the data hook.
+    function previewCashOutSettlementFrom(
+        address terminal,
+        address holder,
+        uint256 projectId,
+        uint256 cashOutCount,
+        address tokenToReclaim,
+        bool beneficiaryIsFeeless,
+        bytes calldata metadata
+    )
+        external
+        view
+        returns (
+            JBRuleset memory ruleset,
+            JBCashOutSettlement memory settlement,
             uint256 cashOutTaxRate,
             JBCashOutHookSpecification[] memory hookSpecifications
         );
