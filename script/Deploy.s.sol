@@ -70,7 +70,7 @@ contract Deploy is Script, Sphinx {
             owner: safeAddress(), feeProjectOwner: safeAddress(), trustedForwarder: trustedForwarder
         });
         JBDirectory directory = new JBDirectory{salt: keccak256(abi.encode(_CORE_DEPLOYMENT_NONCE))}({
-            permissions: permissions, projects: projects, owner: safeAddress()
+            permissions: permissions, projects: projects, trustedForwarder: trustedForwarder
         });
         JBSplits splits = new JBSplits{salt: keccak256(abi.encode(_CORE_DEPLOYMENT_NONCE))}(directory);
         JBRulesets rulesets = new JBRulesets{salt: keccak256(abi.encode(_CORE_DEPLOYMENT_NONCE))}(directory);
@@ -106,7 +106,6 @@ contract Deploy is Script, Sphinx {
 
         // If the manager is not the deployer we transfer all ownership to it.
         if (manager != safeAddress() && manager != address(0)) {
-            directory.transferOwnership(manager);
             feeless.transferOwnership(manager);
             prices.transferOwnership(manager);
             projects.transferOwnership(manager);

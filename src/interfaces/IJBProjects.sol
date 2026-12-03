@@ -36,6 +36,11 @@ interface IJBProjects is IERC721 {
     /// @notice Returns the total number of projects that have been created.
     function count() external view returns (uint256);
 
+    /// @notice Returns the address that created a project.
+    /// @param projectId The ID of the project to get the creator of.
+    /// @return The address that created the project.
+    function creatorOf(uint256 projectId) external view returns (address);
+
     /// @notice Returns the token URI resolver.
     function tokenUriResolver() external view returns (IJBTokenUriResolver);
 

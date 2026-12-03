@@ -14,6 +14,7 @@ import {JBApprovalStatus} from "./enums/JBApprovalStatus.sol";
 import {IJBController} from "./interfaces/IJBController.sol";
 import {IJBDirectory} from "./interfaces/IJBDirectory.sol";
 import {IJBDirectoryAccessControl} from "./interfaces/IJBDirectoryAccessControl.sol";
+import {IJBDirectoryTerminalMigrationAccessControl} from "./interfaces/IJBDirectoryTerminalMigrationAccessControl.sol";
 import {IJBFundAccessLimits} from "./interfaces/IJBFundAccessLimits.sol";
 import {IJBMigratable} from "./interfaces/IJBMigratable.sol";
 import {IJBPayerTracker} from "./interfaces/IJBPayerTracker.sol";
@@ -49,7 +50,14 @@ import {JBTerminalConfig} from "./structs/JBTerminalConfig.sol";
 /// @dev Supports ERC-2771 meta-transactions. Implements `IJBMigratable` for controller-to-controller migration.
 /// An omnichain deployer address is trusted to launch and queue rulesets on behalf of any project for cross-chain
 /// coordination.
-contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigratable, IJBPayerTracker {
+contract JBController is
+    JBPermissioned,
+    ERC2771Context,
+    IJBController,
+    IJBDirectoryTerminalMigrationAccessControl,
+    IJBMigratable,
+    IJBPayerTracker
+{
     // A library that parses packed ruleset metadata into a friendlier format.
     using JBRulesetMetadataResolver for JBRuleset;
 
@@ -549,8 +557,10 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
             uriOf[projectId] = projectUri;
         }
 
-        // Set this contract as the project's controller in the directory.
-        DIRECTORY.setControllerOf({projectId: projectId, controller: IERC165(this)});
+        // Set this contract as the project's controller in the directory if it isn't already.
+        if (DIRECTORY.controllerOf(projectId) != IERC165(this)) {
+            DIRECTORY.setControllerOf({projectId: projectId, controller: IERC165(this)});
+        }
 
         // Configure the terminals.
         _configureTerminals({projectId: projectId, terminalConfigurations: terminalConfigurations});
@@ -952,6 +962,13 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
         return _currentRulesetOf(projectId).expandMetadata().allowSetTerminals;
     }
 
+    /// @notice Whether the project's current ruleset allows migrating or removing terminals.
+    /// @param projectId The ID of the project to check.
+    /// @return A `bool` which is true if the project allows terminal migration.
+    function terminalMigrationAllowed(uint256 projectId) external view override returns (bool) {
+        return _currentRulesetOf(projectId).allowTerminalMigration();
+    }
+
     /// @notice Returns the project's total token supply including tokens that have been reserved but not yet minted.
     /// @param projectId The ID of the project to get the total token supply of.
     /// @return The total supply of the project's token, including pending reserved tokens.
@@ -986,6 +1003,7 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
     function supportsInterface(bytes4 interfaceId) public pure override returns (bool) {
         return interfaceId == type(IJBController).interfaceId || interfaceId == type(IJBProjectUriRegistry).interfaceId
             || interfaceId == type(IJBDirectoryAccessControl).interfaceId
+            || interfaceId == type(IJBDirectoryTerminalMigrationAccessControl).interfaceId
             || interfaceId == type(IJBMigratable).interfaceId || interfaceId == type(IJBPermissioned).interfaceId
             || interfaceId == type(IJBPayerTracker).interfaceId || interfaceId == type(IERC165).interfaceId;
     }

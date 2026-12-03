@@ -53,6 +53,12 @@ contract JBProjects is ERC721, ERC2771Context, Ownable, IJBProjects, IJBPayerTra
     /// @dev The resulting ERC-721 token ID for each project is the newly incremented count value.
     uint256 public override count;
 
+    /// @notice The address that created each project.
+    /// @dev Recorded as `_msgSender()` during `createFor`, allowing a project's creator to set its first controller in
+    /// `JBDirectory`.
+    /// @custom:param projectId The ID of the project to get the creator of.
+    mapping(uint256 projectId => address) public override creatorOf;
+
     /// @notice The contract resolving each project ID to its ERC721 URI.
     IJBTokenUriResolver public override tokenUriResolver;
 
@@ -141,7 +147,13 @@ contract JBProjects is ERC721, ERC2771Context, Ownable, IJBProjects, IJBPayerTra
         // Increment the count, which will be used as the ID.
         projectId = ++count;
 
-        emit Create({projectId: projectId, owner: owner, caller: _msgSender()});
+        // Keep a reference to the creator.
+        address creator = _msgSender();
+
+        // Store the project's creator so it can set the project's first controller.
+        creatorOf[projectId] = creator;
+
+        emit Create({projectId: projectId, owner: owner, caller: creator});
 
         // Mint the project.
         _safeMint({to: owner, tokenId: projectId});
@@ -154,7 +166,7 @@ contract JBProjects is ERC721, ERC2771Context, Ownable, IJBProjects, IJBPayerTra
             // Resolve and expose the fee payer so a `pay`-routing fee receiver credits the account that paid the
             // fee, not an intermediary. The caller may itself be an `IJBPayerTracker` (a deployer/controller
             // forwarding a user's fee), in which case its upstream payer is used. Cleared immediately after.
-            originalPayer = JBPayerTrackerLib.resolve(_msgSender());
+            originalPayer = JBPayerTrackerLib.resolve(creator);
             Address.sendValue({recipient: receiver, amount: fee});
             originalPayer = address(0);
         }
