@@ -1017,12 +1017,8 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
         // Queue the rulesets.
         rulesetId = _queueRulesets({projectId: projectId, rulesetConfigurations: rulesetConfigurations});
 
-        // Fail fast if any configured terminal accounting context requires a price feed that is not usable.
-        _validateLaunchPriceFeeds({
-            projectId: projectId,
-            rulesetConfigurations: rulesetConfigurations,
-            terminalConfigurations: terminalConfigurations
-        });
+        // Fail fast if any registered terminal accounting context requires a price feed that is not usable.
+        _validateLaunchPriceFeeds(projectId);
     }
 
     /// @notice Set up a project's terminals.
@@ -1034,7 +1030,7 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
 
         for (uint256 i; i < terminalConfigurations.length;) {
             // Set the terminal configuration being iterated on.
-            JBTerminalConfig memory terminalConfig = terminalConfigurations[i];
+            JBTerminalConfig calldata terminalConfig = terminalConfigurations[i];
 
             // Add the accounting contexts for the specified tokens.
             terminalConfig.terminal
@@ -1068,7 +1064,7 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
     {
         for (uint256 i; i < rulesetConfigurations.length;) {
             // Get a reference to the ruleset config being iterated on.
-            JBRulesetConfig memory rulesetConfig = rulesetConfigurations[i];
+            JBRulesetConfig calldata rulesetConfig = rulesetConfigurations[i];
 
             // Make sure its reserved percent is valid.
             if (rulesetConfig.metadata.reservedPercent > JBConstants.MAX_RESERVED_PERCENT) {
@@ -1310,13 +1306,15 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
         IJBToken token = TOKENS.mintFor({holder: address(this), projectId: projectId, count: tokenCount});
 
         // Send reserved tokens to splits and get a reference to the amount left after the splits have all been paid.
-        uint256 leftoverTokenCount = _sendReservedTokensToSplitGroupOf({
-            projectId: projectId,
-            rulesetId: ruleset.id,
-            groupId: JBSplitGroupIds.RESERVED_TOKENS,
-            tokenCount: tokenCount,
-            token: token
-        });
+        uint256 leftoverTokenCount = tokenCount == 0
+            ? 0
+            : _sendReservedTokensToSplitGroupOf({
+                projectId: projectId,
+                rulesetId: ruleset.id,
+                groupId: JBSplitGroupIds.RESERVED_TOKENS,
+                tokenCount: tokenCount,
+                token: token
+            });
 
         // Mint any leftover tokens to the project owner.
         if (leftoverTokenCount > 0) {
@@ -1443,46 +1441,51 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
         return RULESETS.upcomingOf(projectId);
     }
 
-    /// @notice Verifies that every cross-currency terminal accounting context configured at launch has a usable price
-    /// feed against the initial ruleset's base currency.
-    /// @dev Reverts with `JBController_MissingPriceFeed` if a required price feed returns zero; missing or reverting
-    /// feeds propagate their underlying revert directly, preventing launches whose first payment would revert during
-    /// currency conversion.
+    /// @notice Verifies that every cross-currency terminal accounting context registered for a launching project has a
+    /// usable price feed against the effective initial ruleset's base currency.
+    /// @dev Resolves the effective initial ruleset after ruleset queueing (`_currentRulesetOf`, falling back to
+    /// `_upcomingRulesetOf`) and queries each registered terminal's authoritative accounting contexts. Reverts with
+    /// `JBController_MissingPriceFeed` if a required price feed returns zero at the context's decimals; missing or
+    /// reverting feeds propagate their underlying revert directly, preventing launches whose first payment would revert
+    /// during currency conversion.
     /// @param projectId The ID of the project being launched.
-    /// @param rulesetConfigurations The ruleset configurations being queued.
-    /// @param terminalConfigurations The terminal configurations being set up.
-    function _validateLaunchPriceFeeds(
-        uint256 projectId,
-        JBRulesetConfig[] calldata rulesetConfigurations,
-        JBTerminalConfig[] calldata terminalConfigurations
-    )
-        internal
-        view
-    {
-        // Nothing to validate when either rulesets or terminals are omitted at launch.
-        if (rulesetConfigurations.length == 0 || terminalConfigurations.length == 0) return;
+    function _validateLaunchPriceFeeds(uint256 projectId) internal view {
+        // Resolve the effective initial ruleset that will govern the first payment.
+        JBRuleset memory ruleset = _currentRulesetOf(projectId);
+        if (ruleset.id == 0) ruleset = _upcomingRulesetOf(projectId);
+        if (ruleset.id == 0) return;
 
-        // Payments are priced against the initial ruleset's base currency.
-        uint256 baseCurrency = rulesetConfigurations[0].metadata.baseCurrency;
+        // Payments are priced against the effective initial ruleset's base currency.
+        uint256 baseCurrency = ruleset.baseCurrency();
 
-        for (uint256 i; i < terminalConfigurations.length;) {
-            JBAccountingContext[] calldata accountingContexts = terminalConfigurations[i].accountingContextsToAccept;
+        // Fetch the project's authoritative registered terminals.
+        IJBTerminal[] memory terminals = DIRECTORY.terminalsOf(projectId);
+        uint256 numberOfTerminals = terminals.length;
 
-            for (uint256 j; j < accountingContexts.length;) {
-                uint256 contextCurrency = accountingContexts[j].currency;
+        for (uint256 i; i < numberOfTerminals;) {
+            // Query the terminal's authoritative registered accounting contexts.
+            JBAccountingContext[] memory contexts = terminals[i].accountingContextsOf(projectId);
+            uint256 numberOfContexts = contexts.length;
+
+            for (uint256 j; j < numberOfContexts;) {
+                JBAccountingContext memory context = contexts[j];
 
                 // Only cross-currency contexts require a price feed; same-currency payments convert 1:1.
-                if (contextCurrency != baseCurrency) {
-                    // Match `JBTerminalStore._computePayFrom` lookup direction: price of one `baseCurrency` unit
-                    // denominated in `contextCurrency`. Let missing/reverting feeds propagate directly; also fail fast
-                    // if a feed returns 0 (e.g. stale or unavailable).
+                if (context.currency != baseCurrency) {
+                    // Match `JBTerminalStore._computePayFrom` lookup direction and precision: price of one
+                    // `baseCurrency` unit denominated in `context.currency` scaled to `context.decimals`. Let
+                    // missing/reverting feeds propagate directly; also fail fast if a feed returns 0 (e.g. stale,
+                    // unavailable, or truncating to zero at the context's decimals).
                     uint256 price = PRICES.pricePerUnitOf({
-                        projectId: projectId, pricingCurrency: contextCurrency, unitCurrency: baseCurrency, decimals: 18
+                        projectId: projectId,
+                        pricingCurrency: context.currency,
+                        unitCurrency: baseCurrency,
+                        decimals: context.decimals
                     });
 
                     if (price == 0) {
                         revert JBController_MissingPriceFeed({
-                            projectId: projectId, pricingCurrency: contextCurrency, unitCurrency: baseCurrency
+                            projectId: projectId, pricingCurrency: context.currency, unitCurrency: baseCurrency
                         });
                     }
                 }
