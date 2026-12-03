@@ -366,6 +366,10 @@ interface IJBController is IERC165, IJBProjectUriRegistry, IJBDirectoryAccessCon
     function sealPriceFeedFor(uint256 projectId, uint256 pricingCurrency, uint256 unitCurrency) external;
 
     /// @notice Permanently seals selected project commitments across `JBRulesets`, `JBDirectory`, and `JBPrices`.
+    /// @dev Sealing any controller-enforced ruleset flag requires the project's controller to already be sealed in
+    /// `JBDirectory` or to be sealed in the same call (`sealController = true`). Sealing
+    /// `JBSealedFlags.ALLOW_SET_TERMINALS` requires the project's terminals to already be sealed in `JBDirectory` or
+    /// to be sealed in the same call (`sealTerminals = true`).
     /// @param projectId The ID of the project to seal commitments for.
     /// @param rulesetFlagsMask The bitwise OR of `JBSealedFlags` constants to seal in `JBRulesets`, or 0 to skip.
     /// @param sealController Whether to permanently seal controller changes in `JBDirectory`.

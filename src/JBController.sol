@@ -108,6 +108,11 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
     /// @notice Thrown when the project's current ruleset does not allow setting a custom token.
     error JBController_RulesetSetTokenNotAllowed(uint256 projectId);
 
+    /// @notice Thrown when sealing `JBSealedFlags.ALLOW_SET_TERMINALS` while the project's terminals are not sealed and
+    /// are not being sealed in the same call, since `JBDirectory.setTerminalsSealedOf` must be set to prevent
+    /// controller-mediated or post-migration terminal changes.
+    error JBController_TerminalsMustBeSealed(uint256 projectId);
+
     /// @notice Thrown when the terminal did not pull the full token allowance during a payout.
     error JBController_TerminalTokensNotTransferred(address terminal, address token, uint256 allowance);
 
@@ -121,11 +126,11 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
     // ----------------------- internal constants ------------------------ //
     //*********************************************************************//
 
-    /// @notice Bitmask of ruleset seal flags whose runtime enforcement lives in `JBController`, so sealing any of them
-    /// requires the project's controller to also be sealed in `JBDirectory`.
+    /// @notice Bitmask of ruleset seal flags whose runtime enforcement depends on `JBController`, so sealing any of
+    /// them requires the project's controller to also be sealed in `JBDirectory`.
     uint256 internal constant _CONTROLLER_ENFORCED_SEAL_MASK = JBSealedFlags.ALLOW_OWNER_MINTING
-        | JBSealedFlags.ALLOW_SET_CUSTOM_TOKEN | JBSealedFlags.ALLOW_ADD_PRICE_FEED
-        | JBSealedFlags.PAUSE_CREDIT_TRANSFERS;
+        | JBSealedFlags.ALLOW_SET_CUSTOM_TOKEN | JBSealedFlags.ALLOW_TERMINAL_MIGRATION
+        | JBSealedFlags.ALLOW_ADD_PRICE_FEED | JBSealedFlags.PAUSE_CREDIT_TRANSFERS;
 
     //*********************************************************************//
     // --------------- public immutable stored properties ---------------- //
@@ -743,7 +748,10 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
     /// @dev Strictly restricted to the project's owner; delegated operators (including `ROOT`) cannot call this. Each
     /// requested seal is one-way and irreversible. Sealing any controller-enforced ruleset flag requires the project's
     /// controller to already be sealed in `JBDirectory` or to be sealed in the same call (`sealController = true`),
-    /// preventing a future controller swap from bypassing those seals.
+    /// preventing a future controller swap from bypassing those seals. Sealing `JBSealedFlags.ALLOW_SET_TERMINALS`
+    /// requires the project's terminals to already be sealed in `JBDirectory` or to be sealed in the same call
+    /// (`sealTerminals = true`), preventing controller-mediated or post-migration terminal changes from bypassing the
+    /// seal.
     /// @param projectId The ID of the project to seal commitments for.
     /// @param rulesetFlagsMask The bitwise OR of `JBSealedFlags` constants to seal in `JBRulesets`, or 0 to skip.
     /// @param sealController Whether to permanently seal controller changes in `JBDirectory`.
@@ -768,6 +776,15 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
                 && !DIRECTORY.setControllerSealedOf(projectId)
         ) {
             revert JBController_ControllerMustBeSealed(projectId);
+        }
+
+        // Sealing `ALLOW_SET_TERMINALS` is only permanent if `JBDirectory.setTerminalsSealedOf` is also sealed,
+        // closing both controller-migration and raw-controller (`launchRulesetsFor`) bypasses.
+        if (
+            (rulesetFlagsMask & JBSealedFlags.ALLOW_SET_TERMINALS) != 0 && !sealTerminals
+                && !DIRECTORY.setTerminalsSealedOf(projectId)
+        ) {
+            revert JBController_TerminalsMustBeSealed(projectId);
         }
 
         // Seal ruleset metadata flags and/or ruleset queueing when requested.
