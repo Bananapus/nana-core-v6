@@ -9,6 +9,7 @@ import {IERC165} from "@openzeppelin/contracts/utils/introspection/IERC165.sol";
 import {JBPermissioned} from "./abstract/JBPermissioned.sol";
 import {IJBDirectory} from "./interfaces/IJBDirectory.sol";
 import {IJBDirectoryAccessControl} from "./interfaces/IJBDirectoryAccessControl.sol";
+import {IJBDirectoryTerminalMigrationAccessControl} from "./interfaces/IJBDirectoryTerminalMigrationAccessControl.sol";
 import {IJBMigratable} from "./interfaces/IJBMigratable.sol";
 import {IJBPermissions} from "./interfaces/IJBPermissions.sol";
 import {IJBProjects} from "./interfaces/IJBProjects.sol";
@@ -223,20 +224,21 @@ contract JBDirectory is JBPermissioned, ERC2771Context, IJBDirectory {
 
         // If the caller is not the project's controller, enforce the controller's terminal access rules.
         if (msg.sender != address(controller)) {
-            // Check whether the controller enforces directory access control.
-            bool hasAccessControl = controller.supportsInterface(type(IJBDirectoryAccessControl).interfaceId);
-
             // The project's ruleset must allow setting terminals.
-            if (hasAccessControl && !IJBDirectoryAccessControl(address(controller)).setTerminalsAllowed(projectId)) {
+            if (
+                controller.supportsInterface(type(IJBDirectoryAccessControl).interfaceId)
+                    && !IJBDirectoryAccessControl(address(controller)).setTerminalsAllowed(projectId)
+            ) {
                 revert JBDirectory_SetTerminalsNotAllowed({projectId: projectId});
             }
 
             // Removing an existing terminal can hide its surplus from cash-out accounting, so require terminal
             // migration permission whenever any currently registered terminal is omitted from the new list.
             if (
-                hasAccessControl
-                    && _isRemovingTerminal({currentTerminals: _terminalsOf[projectId], newTerminals: terminals})
-                    && !IJBDirectoryAccessControl(address(controller)).terminalMigrationAllowed(projectId)
+                _isRemovingTerminal({currentTerminals: _terminalsOf[projectId], newTerminals: terminals})
+                    && controller.supportsInterface(type(IJBDirectoryTerminalMigrationAccessControl).interfaceId)
+                    && !IJBDirectoryTerminalMigrationAccessControl(address(controller))
+                        .terminalMigrationAllowed(projectId)
             ) {
                 revert JBDirectory_RemoveTerminalsNotAllowed({projectId: projectId});
             }
