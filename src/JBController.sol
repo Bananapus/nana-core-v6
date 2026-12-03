@@ -130,7 +130,8 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
     /// them requires the project's controller to also be sealed in `JBDirectory`.
     uint256 internal constant _CONTROLLER_ENFORCED_SEAL_MASK = JBSealedFlags.ALLOW_OWNER_MINTING
         | JBSealedFlags.ALLOW_SET_CUSTOM_TOKEN | JBSealedFlags.ALLOW_TERMINAL_MIGRATION
-        | JBSealedFlags.ALLOW_ADD_PRICE_FEED | JBSealedFlags.PAUSE_CREDIT_TRANSFERS;
+        | JBSealedFlags.ALLOW_SET_CONTROLLER | JBSealedFlags.ALLOW_ADD_PRICE_FEED
+        | JBSealedFlags.PAUSE_CREDIT_TRANSFERS;
 
     //*********************************************************************//
     // --------------- public immutable stored properties ---------------- //
