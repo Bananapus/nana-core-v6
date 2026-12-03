@@ -16,7 +16,8 @@ import {JBRuleset} from "./structs/JBRuleset.sol";
 /// Projects queue future rulesets to schedule changes; once a ruleset's duration expires, the next approved ruleset
 /// takes effect automatically.
 /// @dev Rulesets form a linked list via `basedOnId`. Each ruleset ID is the unix timestamp when it was first stored.
-/// Weight decays across cycles using `weightCutPercent` via O(log n) fixed-point binary exponentiation in
+/// Weight decays across cycles using `weightCutPercent` via closed-form O(log n) 2^255 fixed-point binary
+/// exponentiation (rounding down at each fixed-point step, with direct single-step `mulDiv` for 1-cycle decay) in
 /// `deriveWeightFrom`. Approval hooks can gate whether a queued ruleset actually takes effect.
 contract JBRulesets is JBControlled, IJBRulesets {
     //*********************************************************************//
@@ -544,8 +545,11 @@ contract JBRulesets is JBControlled, IJBRulesets {
     }
 
     /// @notice The accumulated weight change since the specified ruleset.
-    /// @dev Computes `baseRulesetWeight * ((MAX - weightCutPercent) / MAX) ^ weightCutMultiple` in O(log n) time using
-    /// fixed-point binary exponentiation scaled by `_WEIGHT_SCALE` (2^255).
+    /// @dev Computes `baseRulesetWeight * ((MAX - weightCutPercent) / MAX) ^ weightCutMultiple` in O(log n) time.
+    /// Single-cycle decay (`baseRulesetDuration == 0` or `weightCutMultiple == 1`) uses a direct `mulDiv` with zero
+    /// fixed-point truncation error. Multi-cycle decay (`weightCutMultiple > 1`) uses closed-form 2^255 fixed-point
+    /// binary exponentiation scaled by `_WEIGHT_SCALE` (2^255), rounding down at each squaring and multiplication step
+    /// before applying the accumulated factor to `baseRulesetWeight` with a final floor `mulDiv`.
     /// @param baseRulesetStart The start time of the base ruleset.
     /// @param baseRulesetDuration The duration of the base ruleset.
     /// @param baseRulesetWeight The weight of the base ruleset.
@@ -589,6 +593,16 @@ contract JBRulesets is JBControlled, IJBRulesets {
 
         // If no full cycle has elapsed, the weight doesn't change.
         if (weightCutMultiple == 0) return baseRulesetWeight;
+
+        // A single elapsed cycle uses a direct `mulDiv` to match the `baseRulesetDuration == 0` branch with zero
+        // fixed-point truncation error.
+        if (weightCutMultiple == 1) {
+            return mulDiv({
+                x: baseRulesetWeight,
+                y: JBConstants.MAX_WEIGHT_CUT_PERCENT - baseRulesetWeightCutPercent,
+                denominator: JBConstants.MAX_WEIGHT_CUT_PERCENT
+            });
+        }
 
         // A 100% weight cut reduces weight to 0 after at least one cycle.
         if (baseRulesetWeightCutPercent == JBConstants.MAX_WEIGHT_CUT_PERCENT) return 0;
