@@ -364,7 +364,14 @@ interface IJBController is IERC165, IJBProjectUriRegistry, IJBDirectoryAccessCon
     /// @return The amount of reserved tokens minted and sent.
     function sendReservedTokensToSplitsOf(uint256 projectId) external returns (uint256);
 
+    /// @notice Sets a project's cross-ruleset durable locked split groups.
+    /// @dev Strictly restricted to the project's NFT owner (excluding delegated or signed operators).
+    /// @param projectId The ID of the project to set the durable locked split groups of.
+    /// @param splitGroups An array of split groups containing durable locked splits to set.
+    function setLockedSplitGroupsOf(uint256 projectId, JBSplitGroup[] calldata splitGroups) external;
+
     /// @notice Sets a project's split groups.
+    /// @dev Non-zero `rulesetId` values must reference an existing ruleset for the project.
     /// @param projectId The ID of the project to set the split groups of.
     /// @param rulesetId The ID of the ruleset the split groups should be active in.
     /// @param splitGroups An array of split groups to set.

@@ -84,11 +84,18 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
     /// @notice Thrown when the caller is not the directory.
     error JBController_OnlyDirectory(address sender, IJBDirectory directory);
 
+    /// @notice Thrown when the caller is not the project's NFT owner.
+    error JBController_OnlyProjectOwner(address caller, address owner);
+
     /// @notice Thrown when migrating a project that still has pending reserved tokens.
     error JBController_PendingReservedTokens(uint256 pendingReservedTokenBalance);
 
     /// @notice Thrown when a reserved token split routes back into the same project via the terminal-payment path.
     error JBController_ReservedTokenSplitProjectSameAsOwner(uint256 projectId);
+
+    /// @notice Thrown when setting split groups for a non-zero ruleset ID that does not exist for the project, so
+    /// arbitrary nonexistent ruleset IDs cannot be populated with locked splits.
+    error JBController_RulesetNotFound(uint256 rulesetId);
 
     /// @notice Thrown when launching rulesets for a project that has already launched.
     error JBController_RulesetsAlreadyLaunched(uint256 projectId);
@@ -711,9 +718,26 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
         return _sendReservedTokensToSplitsOf(projectId);
     }
 
+    /// @notice Configures cross-ruleset durable locked splits for a project's split groups. Active durable locked
+    /// splits persist across ruleset changes until their lock expires and must be preserved in subsequent updates.
+    /// @dev Strictly restricted to the project's NFT owner (excluding delegated or signed operators), because durable
+    /// locked splits bind payouts and reserved tokens across future rulesets.
+    /// @param projectId The ID of the project to set the durable locked split groups of.
+    /// @param splitGroups An array of split groups containing durable locked splits to set.
+    function setLockedSplitGroupsOf(uint256 projectId, JBSplitGroup[] calldata splitGroups) external override {
+        // Strictly require the project's NFT owner so delegated or signed operators cannot bind future rulesets.
+        address sender = _msgSender();
+        address owner = _ownerOf(projectId);
+        if (sender != owner) revert JBController_OnlyProjectOwner({caller: sender, owner: owner});
+
+        // Set the durable locked split groups.
+        SPLITS.setLockedSplitGroupsOf({projectId: projectId, splitGroups: splitGroups});
+    }
+
     /// @notice Configures how a project distributes payouts and reserved tokens. Locked splits from the current
     /// configuration must be preserved in the new split groups.
-    /// @dev Can only be called by the project's owner or an operator with `SET_SPLIT_GROUPS` permission.
+    /// @dev Can only be called by the project's owner or an operator with `SET_SPLIT_GROUPS` permission. Non-zero
+    /// `rulesetId` values must reference an existing ruleset for the project.
     /// @param projectId The ID of the project to set the split groups of.
     /// @param rulesetId The ID of the ruleset the split groups should be active in. Use a `rulesetId` of 0 to set the
     /// default split groups, which are used when a ruleset has no splits set. If there are no default splits and no
@@ -731,6 +755,13 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
         _requirePermissionFrom({
             account: _ownerOf(projectId), projectId: projectId, permissionId: JBPermissionIds.SET_SPLIT_GROUPS
         });
+
+        // Require non-zero ruleset IDs to exist in `RULESETS` so arbitrary nonexistent ruleset IDs cannot be populated
+        // with locked splits that bloat the local-lock index or crowd out durable locked splits. `cycleNumber` is
+        // non-zero if and only if the ruleset was initialized for this project.
+        if (rulesetId != 0 && RULESETS.getRulesetOf({projectId: projectId, rulesetId: rulesetId}).cycleNumber == 0) {
+            revert JBController_RulesetNotFound(rulesetId);
+        }
 
         // Set the split groups.
         SPLITS.setSplitGroupsOf({projectId: projectId, rulesetId: rulesetId, splitGroups: splitGroups});
