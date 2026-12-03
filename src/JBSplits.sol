@@ -42,6 +42,22 @@ contract JBSplits is JBControlled, IJBSplits {
     // --------------------- internal stored properties ------------------ //
     //*********************************************************************//
 
+    /// @notice Tracks whether a ruleset ID is currently indexed in `_lockedRulesetIdsOf` for a project and group.
+    /// @dev Maintained alongside `_lockedRulesetIdsOf` so each ruleset ID appears at most once in the index.
+    /// @custom:param projectId The ID of the project the indexed ruleset belongs to.
+    /// @custom:param groupId The ID of the split group.
+    /// @custom:param rulesetId The ID of the ruleset (including `FALLBACK_RULESET_ID`) to check.
+    mapping(uint256 projectId => mapping(uint256 groupId => mapping(uint256 rulesetId => bool))) internal
+        _isLockedRulesetIdOf;
+
+    /// @notice The ruleset IDs (including `FALLBACK_RULESET_ID`) that may hold active ruleset-local locked splits for a
+    /// project and group.
+    /// @dev Entries are added when `_setSplitsOf` writes an active local lock and pruned via swap-and-pop once no
+    /// active local locks remain in that ruleset.
+    /// @custom:param projectId The ID of the project.
+    /// @custom:param groupId The ID of the split group.
+    mapping(uint256 projectId => mapping(uint256 groupId => uint256[])) internal _lockedRulesetIdsOf;
+
     /// @notice The number of cross-ruleset durable locked splits currently stored in a group given a project ID and
     /// group ID.
     /// @custom:param projectId The ID of the project the durable locked splits apply to.
@@ -108,11 +124,14 @@ contract JBSplits is JBControlled, IJBSplits {
     //*********************************************************************//
 
     /// @notice Configure cross-ruleset durable locked splits for a project's split groups. Durable locked splits
-    /// persist across ruleset changes until their lock expires and take strict priority over discretionary splits.
+    /// persist across ruleset changes until their lock expires and take priority over unlocked discretionary splits
+    /// while preserving all active ruleset-local locked splits.
     /// @dev Only the project's controller can set durable locked splits — unless the group ID encodes `msg.sender` in
     /// its lower 160 bits with non-zero upper 96 bits, which enables self-managed splits.
     /// @dev Every split passed must have `lockedUntil > block.timestamp`. Active durable locked splits cannot be
-    /// removed or reduced until their lock expires; expired durable locked splits can be dropped.
+    /// removed or reduced until their lock expires; expired durable locked splits can be dropped. Durable locked
+    /// splits plus the highest active ruleset-local locked split total across any ruleset (including fallback ruleset
+    /// 0) must not exceed 100%.
     /// @param projectId The ID of the project to set the durable locked split groups of.
     /// @param splitGroups An array of split groups containing durable locked splits to set.
     function setLockedSplitGroupsOf(uint256 projectId, JBSplitGroup[] calldata splitGroups) external override {
@@ -193,9 +212,10 @@ contract JBSplits is JBControlled, IJBSplits {
         return _getActiveLockedStructsFor({projectId: projectId, groupId: groupId});
     }
 
-    /// @notice Get the list of split recipients for a project's group within a given ruleset. Merges active
-    /// cross-ruleset durable locked splits first, followed by discretionary splits for the ruleset (falling back to
-    /// ruleset 0 if none are set for the specific ruleset) that fit within the remaining percentage budget.
+    /// @notice Get the list of split recipients for a project's group within a given ruleset. Merges splits in strict
+    /// 3-tier priority: active cross-ruleset durable locked splits first, active ruleset-local locked splits from the
+    /// resolved ruleset table (falling back to ruleset 0 if none are configured) second, and unlocked discretionary
+    /// splits that fit within the remaining percentage budget third.
     /// @param projectId The ID of the project to get splits for.
     /// @param rulesetId The ruleset to look up splits in. Falls back to ruleset 0 if none are found.
     /// @param groupId The split group ID (e.g. token address for payout groups, or a custom ID for reserved tokens).
@@ -236,18 +256,19 @@ contract JBSplits is JBControlled, IJBSplits {
             }
         }
 
-        // Durable locked splits take strict priority; omit any discretionary split that would push the combined total
-        // above 100% so pre-queued rulesets cannot overflow distribution or block durable locked splits.
+        // Remaining budget after tier 1 (active durable locked splits).
         uint256 remainingPercent = JBConstants.SPLITS_TOTAL_PERCENT - lockedTotal;
-        uint256 runningDiscretionary;
-        uint256 includedDiscretionaryCount;
 
+        // Tier 2: count all active ruleset-local locked splits first so unlocked entries earlier in the table cannot
+        // consume budget ahead of them. The write invariant guarantees tier 1 + tier 2 <= 100%.
+        uint256 localLockedTotal;
+        uint256 includedLocalLockedCount;
         for (uint256 i; i < discretionaryCount;) {
-            uint256 splitPercent = discretionary[i].percent;
-            if (runningDiscretionary + splitPercent <= remainingPercent) {
-                runningDiscretionary += splitPercent;
+            // forge-lint: disable-next-line(block-timestamp)
+            if (block.timestamp < discretionary[i].lockedUntil) {
+                localLockedTotal += discretionary[i].percent;
                 unchecked {
-                    ++includedDiscretionaryCount;
+                    ++includedLocalLockedCount;
                 }
             }
             unchecked {
@@ -255,10 +276,32 @@ contract JBSplits is JBControlled, IJBSplits {
             }
         }
 
+        // Tier 3: count unlocked discretionary splits that fit within the remaining budget after tier 1 and tier 2.
+        uint256 runningDiscretionary = localLockedTotal;
+        uint256 includedUnlockedCount;
+        if (runningDiscretionary < remainingPercent) {
+            for (uint256 i; i < discretionaryCount;) {
+                // forge-lint: disable-next-line(block-timestamp)
+                if (block.timestamp >= discretionary[i].lockedUntil) {
+                    uint256 splitPercent = discretionary[i].percent;
+                    if (runningDiscretionary + splitPercent <= remainingPercent) {
+                        runningDiscretionary += splitPercent;
+                        unchecked {
+                            ++includedUnlockedCount;
+                        }
+                    }
+                }
+                unchecked {
+                    ++i;
+                }
+            }
+        }
+
+        uint256 includedDiscretionaryCount = includedLocalLockedCount + includedUnlockedCount;
         // Fast path when no discretionary split fits within the remaining budget.
         if (includedDiscretionaryCount == 0) return activeLocked;
 
-        // Allocate the merged array with active durable locked splits first, followed by fitting discretionary splits.
+        // Allocate the merged array in strict 3-tier order: durable locks, active local locks, fitting unlocked splits.
         splits = new JBSplit[](lockedCount + includedDiscretionaryCount);
 
         for (uint256 i; i < lockedCount;) {
@@ -268,19 +311,39 @@ contract JBSplits is JBControlled, IJBSplits {
             }
         }
 
-        runningDiscretionary = 0;
         uint256 writeIndex = lockedCount;
-        for (uint256 i; i < discretionaryCount;) {
-            uint256 splitPercent = discretionary[i].percent;
-            if (runningDiscretionary + splitPercent <= remainingPercent) {
-                runningDiscretionary += splitPercent;
-                splits[writeIndex] = discretionary[i];
+        if (includedLocalLockedCount > 0) {
+            for (uint256 i; i < discretionaryCount;) {
+                // forge-lint: disable-next-line(block-timestamp)
+                if (block.timestamp < discretionary[i].lockedUntil) {
+                    splits[writeIndex] = discretionary[i];
+                    unchecked {
+                        ++writeIndex;
+                    }
+                }
                 unchecked {
-                    ++writeIndex;
+                    ++i;
                 }
             }
-            unchecked {
-                ++i;
+        }
+
+        if (includedUnlockedCount > 0) {
+            runningDiscretionary = localLockedTotal;
+            for (uint256 i; i < discretionaryCount;) {
+                // forge-lint: disable-next-line(block-timestamp)
+                if (block.timestamp >= discretionary[i].lockedUntil) {
+                    uint256 splitPercent = discretionary[i].percent;
+                    if (runningDiscretionary + splitPercent <= remainingPercent) {
+                        runningDiscretionary += splitPercent;
+                        splits[writeIndex] = discretionary[i];
+                        unchecked {
+                            ++writeIndex;
+                        }
+                    }
+                }
+                unchecked {
+                    ++i;
+                }
             }
         }
     }
@@ -289,10 +352,75 @@ contract JBSplits is JBControlled, IJBSplits {
     // ---------------------- internal transactions ---------------------- //
     //*********************************************************************//
 
+    /// @notice Compute the maximum active ruleset-local locked split percentage across all indexed rulesets (including
+    /// `FALLBACK_RULESET_ID`) for a project and group, pruning any indexed ruleset whose local locks have all expired.
+    /// @param projectId The ID of the project to inspect.
+    /// @param groupId The ID of the split group to inspect.
+    /// @return maxLocalLockedPercent The highest sum of active ruleset-local locked split percentages across any single
+    /// ruleset table for `(projectId, groupId)`.
+    function _maxActiveLocalLockedPercentAndPrune(
+        uint256 projectId,
+        uint256 groupId
+    )
+        internal
+        returns (uint256 maxLocalLockedPercent)
+    {
+        uint256[] storage lockedRulesetIds = _lockedRulesetIdsOf[projectId][groupId];
+        uint256 i;
+
+        while (i < lockedRulesetIds.length) {
+            uint256 rulesetId = lockedRulesetIds[i];
+            uint256 localLockedPercent =
+                _activeLocalLockedPercentOf({projectId: projectId, rulesetId: rulesetId, groupId: groupId});
+
+            if (localLockedPercent == 0) {
+                // Prune expired ruleset ID via swap-and-pop without advancing `i` so the swapped entry is inspected.
+                uint256 lastIndex = lockedRulesetIds.length - 1;
+                if (i != lastIndex) {
+                    lockedRulesetIds[i] = lockedRulesetIds[lastIndex];
+                }
+                lockedRulesetIds.pop();
+                _isLockedRulesetIdOf[projectId][groupId][rulesetId] = false;
+            } else {
+                if (localLockedPercent > maxLocalLockedPercent) {
+                    maxLocalLockedPercent = localLockedPercent;
+                }
+                unchecked {
+                    ++i;
+                }
+            }
+        }
+    }
+
+    /// @notice Remove a ruleset ID from the active-local-lock index for a project and group via swap-and-pop.
+    /// @param projectId The ID of the project.
+    /// @param groupId The ID of the split group.
+    /// @param rulesetId The ID of the ruleset to remove from the index.
+    function _removeLockedRulesetId(uint256 projectId, uint256 groupId, uint256 rulesetId) internal {
+        uint256[] storage lockedRulesetIds = _lockedRulesetIdsOf[projectId][groupId];
+        uint256 count = lockedRulesetIds.length;
+
+        for (uint256 i; i < count;) {
+            if (lockedRulesetIds[i] == rulesetId) {
+                uint256 lastIndex = count - 1;
+                if (i != lastIndex) {
+                    lockedRulesetIds[i] = lockedRulesetIds[lastIndex];
+                }
+                lockedRulesetIds.pop();
+                _isLockedRulesetIdOf[projectId][groupId][rulesetId] = false;
+                return;
+            }
+            unchecked {
+                ++i;
+            }
+        }
+    }
+
     /// @notice Sets the cross-ruleset durable locked splits for a group given a project and group ID.
     /// @dev Every currently active durable locked split must be preserved with matching multiplicity; expired durable
     /// locked splits can be dropped. Every split being set must have `percent > 0` and `lockedUntil > block.timestamp`,
-    /// and the sum of `percent`s must not exceed 100%.
+    /// and the sum of durable locked `percent`s plus the largest active ruleset-local locked `percent` total across any
+    /// ruleset (including `FALLBACK_RULESET_ID`) must not exceed 100%.
     /// @param projectId The ID of the project to set durable locked splits for.
     /// @param groupId The ID of the group to set durable locked splits within.
     /// @param splits An array of durable locked splits to set.
@@ -305,7 +433,11 @@ contract JBSplits is JBControlled, IJBSplits {
             projectId: projectId, rulesetId: 0, currentSplits: currentLockedSplits, newSplits: splits
         });
 
-        // Add up all the `percent`s to make sure their total does not exceed 100%.
+        // Reserve enough headroom for the largest active ruleset-local locked split total across all live rulesets
+        // (including fallback ruleset 0) so durable locks can never displace active ruleset-local locked splits.
+        uint256 maxLocalLockedPercent = _maxActiveLocalLockedPercentAndPrune({projectId: projectId, groupId: groupId});
+
+        // Add up all the `percent`s to make sure their total plus `maxLocalLockedPercent` does not exceed 100%.
         uint256 percentTotal;
 
         // Keep a reference to the number of splits to set.
@@ -331,10 +463,13 @@ contract JBSplits is JBControlled, IJBSplits {
             // Add to the `percent` total.
             percentTotal += split.percent;
 
-            // Ensure the total does not exceed 100%.
-            if (percentTotal > JBConstants.SPLITS_TOTAL_PERCENT) {
+            // Ensure durable locks plus the largest active ruleset-local lock total do not exceed 100%.
+            if (percentTotal + maxLocalLockedPercent > JBConstants.SPLITS_TOTAL_PERCENT) {
                 revert JBSplits_TotalPercentExceeds100({
-                    projectId: projectId, rulesetId: 0, groupId: groupId, percentTotal: percentTotal
+                    projectId: projectId,
+                    rulesetId: 0,
+                    groupId: groupId,
+                    percentTotal: percentTotal + maxLocalLockedPercent
                 });
             }
 
@@ -376,19 +511,17 @@ contract JBSplits is JBControlled, IJBSplits {
         // Get a reference to the current split structs within the project, ruleset, and group.
         JBSplit[] memory currentSplits = _getStructsFor({projectId: projectId, rulesetId: rulesetId, groupId: groupId});
 
-        // Keep a reference to the current number of splits within the group.
-        uint256 numberOfCurrentSplits = currentSplits.length;
-
         // Check to see if all locked splits are included in the array of splits which is being set.
         _validateLockedSplitsPreserved({
             projectId: projectId, rulesetId: rulesetId, currentSplits: currentSplits, newSplits: splits
         });
 
-        // Account for active cross-ruleset durable locked splits in the combined 100% cap.
-        uint256 activeLockedPercent = _activeLockedPercentOf({projectId: projectId, groupId: groupId});
+        // Start the running total with active cross-ruleset durable locked splits so the combined total is at most
+        // 100%.
+        uint256 percentTotal = _activeLockedPercentOf({projectId: projectId, groupId: groupId});
 
-        // Add up all the `percent`s to make sure the combined total is at most 100%.
-        uint256 percentTotal;
+        // Track whether this ruleset table contains at least one active ruleset-local locked split.
+        bool hasActiveLocalLock;
 
         // Keep a reference to the number of splits to set.
         uint256 numberOfSplits = splits.length;
@@ -404,16 +537,19 @@ contract JBSplits is JBControlled, IJBSplits {
                 });
             }
 
-            // Add to the `percent` total.
+            // Detect active ruleset-local locks so the ruleset index stays synchronized.
+            // forge-lint: disable-next-line(block-timestamp)
+            if (block.timestamp < split.lockedUntil) {
+                hasActiveLocalLock = true;
+            }
+
+            // Add to the combined `percent` total.
             percentTotal += split.percent;
 
             // Ensure the combined total with active durable locked splits does not exceed 100%.
-            if (activeLockedPercent + percentTotal > JBConstants.SPLITS_TOTAL_PERCENT) {
+            if (percentTotal > JBConstants.SPLITS_TOTAL_PERCENT) {
                 revert JBSplits_TotalPercentExceeds100({
-                    projectId: projectId,
-                    rulesetId: rulesetId,
-                    groupId: groupId,
-                    percentTotal: activeLockedPercent + percentTotal
+                    projectId: projectId, rulesetId: rulesetId, groupId: groupId, percentTotal: percentTotal
                 });
             }
 
@@ -441,18 +577,66 @@ contract JBSplits is JBControlled, IJBSplits {
 
         // Clean up stale storage slots if the new split count is less than the previous count.
         // This zeroes out leftover packed data to reclaim gas via storage refunds.
-        for (uint256 i = numberOfSplits; i < numberOfCurrentSplits;) {
+        for (uint256 i = numberOfSplits; i < currentSplits.length;) {
             delete _packedSplitParts1Of[projectId][rulesetId][groupId][i];
             delete _packedSplitParts2Of[projectId][rulesetId][groupId][i];
             unchecked {
                 ++i;
             }
         }
+
+        // Maintain the index of rulesets holding active local locks so durable lock writes cannot crowd them out.
+        if (hasActiveLocalLock && !_isLockedRulesetIdOf[projectId][groupId][rulesetId]) {
+            _lockedRulesetIdsOf[projectId][groupId].push(rulesetId);
+            _isLockedRulesetIdOf[projectId][groupId][rulesetId] = true;
+        } else if (!hasActiveLocalLock && _isLockedRulesetIdOf[projectId][groupId][rulesetId]) {
+            _removeLockedRulesetId({projectId: projectId, groupId: groupId, rulesetId: rulesetId});
+        }
     }
 
     //*********************************************************************//
     // -------------------------- internal views ------------------------- //
     //*********************************************************************//
+
+    /// @notice Sum the percentages of all currently active ruleset-local locked splits for a project, ruleset, and
+    /// group.
+    /// @param projectId The ID of the project to sum active local locked splits for.
+    /// @param rulesetId The ID of the ruleset to sum active local locked splits for.
+    /// @param groupId The ID of the group to sum active local locked splits for.
+    /// @return percentTotal The combined percentage of active ruleset-local locked splits.
+    function _activeLocalLockedPercentOf(
+        uint256 projectId,
+        uint256 rulesetId,
+        uint256 groupId
+    )
+        internal
+        view
+        returns (uint256 percentTotal)
+    {
+        uint256 splitCount = _splitCountOf[projectId][rulesetId][groupId];
+
+        for (uint256 i; i < splitCount;) {
+            uint256 packedSplitPart2 = _packedSplitParts2Of[projectId][rulesetId][groupId][i];
+
+            // Skip slots with zero second word since `lockedUntil` is zero and cannot be active.
+            if (packedSplitPart2 > 0) {
+                JBSplit memory split = _unpackSplit({
+                    packedSplitPart1: _packedSplitParts1Of[projectId][rulesetId][groupId][i],
+                    packedSplitPart2: packedSplitPart2
+                });
+
+                // Only active ruleset-local locked splits count toward the reserved local lock ceiling.
+                // forge-lint: disable-next-line(block-timestamp)
+                if (block.timestamp < split.lockedUntil) {
+                    percentTotal += split.percent;
+                }
+            }
+
+            unchecked {
+                ++i;
+            }
+        }
+    }
 
     /// @notice Sum the percentages of all currently active cross-ruleset durable locked splits for a project and group.
     /// @param projectId The ID of the project to sum active durable locked splits for.

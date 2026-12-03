@@ -84,6 +84,9 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
     /// @notice Thrown when the caller is not the directory.
     error JBController_OnlyDirectory(address sender, IJBDirectory directory);
 
+    /// @notice Thrown when the caller is not the project's NFT owner.
+    error JBController_OnlyProjectOwner(address caller, address owner);
+
     /// @notice Thrown when migrating a project that still has pending reserved tokens.
     error JBController_PendingReservedTokens(uint256 pendingReservedTokenBalance);
 
@@ -713,14 +716,15 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
 
     /// @notice Configures cross-ruleset durable locked splits for a project's split groups. Active durable locked
     /// splits persist across ruleset changes until their lock expires and must be preserved in subsequent updates.
-    /// @dev Can only be called by the project's owner or an operator with `SET_SPLIT_GROUPS` permission.
+    /// @dev Strictly restricted to the project's NFT owner (excluding delegated or signed operators), because durable
+    /// locked splits bind payouts and reserved tokens across future rulesets.
     /// @param projectId The ID of the project to set the durable locked split groups of.
     /// @param splitGroups An array of split groups containing durable locked splits to set.
     function setLockedSplitGroupsOf(uint256 projectId, JBSplitGroup[] calldata splitGroups) external override {
-        // Enforce permissions.
-        _requirePermissionFrom({
-            account: _ownerOf(projectId), projectId: projectId, permissionId: JBPermissionIds.SET_SPLIT_GROUPS
-        });
+        // Strictly require the project's NFT owner so delegated or signed operators cannot bind future rulesets.
+        address sender = _msgSender();
+        address owner = _ownerOf(projectId);
+        if (sender != owner) revert JBController_OnlyProjectOwner({caller: sender, owner: owner});
 
         // Set the durable locked split groups.
         SPLITS.setLockedSplitGroupsOf({projectId: projectId, splitGroups: splitGroups});
