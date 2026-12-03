@@ -116,8 +116,8 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
     /// @notice Thrown when a value is less than the required minimum.
     error JBMultiTerminal_UnderMin(uint256 value, uint256 min);
 
-    /// @notice Thrown when an outbound ERC-20 transfer debits more than the requested amount from this terminal,
-    /// protecting other projects' custody from over-debiting tokens.
+    /// @notice Thrown when an ERC-20 transfer or pull-based flow debits an unexpected amount from this terminal,
+    /// protecting shared terminal custody from over-debiting, pull-consumption spoofing, and unrecorded outflows.
     error JBMultiTerminal_UnexpectedTransferDebit(address token, uint256 expected, uint256 actual);
 
     //*********************************************************************//
@@ -450,7 +450,7 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
                 store: STORE
             });
 
-            _verifyCustodyDebit({token: token, custody: custody, authorizedAmount: netPayoutAmount});
+            _verifyCustodyDebit({token: token, custody: custody, authorizedAmount: netPayoutAmount, exact: true});
 
             // Otherwise, if a project is specified, make a payment to it.
         } else if (split.projectId != 0) {
@@ -1268,8 +1268,9 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
             }
         }
 
-        // Get a reference to the balance before receiving tokens.
+        // Get a reference to the balance and cumulative verified outbound custody before receiving tokens.
         uint256 balanceBefore = _balanceOf(token);
+        uint256 outboundBefore = _tCustodyOf({token: token, seed: _TOUTBOUND_SLOT_SEED});
 
         // Prevent callback-capable tokens from nesting another incoming ERC-20 transfer inside this balance-delta
         // measurement.
@@ -1279,8 +1280,25 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
         // Transfer tokens to this terminal from the msg sender.
         _transferFrom({from: _msgSender(), to: payable(address(this)), token: token, amount: amount});
 
-        // The amount should reflect the change in balance.
-        uint256 acceptedAmount = _balanceOf(token) - balanceBefore;
+        // Adjust the post-transfer balance for any legitimate nested outbound transfers of the same token so a
+        // reentrant payout or cash out during a token callback does not distort the accepted inflow.
+        uint256 outboundDelta = _tCustodyOf({token: token, seed: _TOUTBOUND_SLOT_SEED}) - outboundBefore;
+        uint256 adjustedAfter = _balanceOf(token) + outboundDelta;
+        if (adjustedAfter < balanceBefore) {
+            uint256 unexpectedDebit;
+            // Guarded by the comparison above.
+            unchecked {
+                unexpectedDebit = balanceBefore - adjustedAfter;
+            }
+            revert JBMultiTerminal_UnexpectedTransferDebit({token: token, expected: 0, actual: unexpectedDebit});
+        }
+
+        // The accepted amount reflects the net balance increase after accounting for verified nested outflows.
+        uint256 acceptedAmount;
+        // Guarded by the comparison above.
+        unchecked {
+            acceptedAmount = adjustedAfter - balanceBefore;
+        }
 
         // Track accepted ERC-20 inflows in transient storage so an enclosing outbound custody check cannot be masked by
         // a reentrant deposit.
@@ -1328,11 +1346,12 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
     }
 
     /// @notice Logic to be triggered after transferring tokens from this terminal.
-    /// @dev Verifies the receiver consumed its full temporary pull allowance and did not over-debit terminal custody.
+    /// @dev Verifies the receiver consumed its full temporary pull allowance and debited the exact authorized amount
+    /// from terminal custody.
     /// @param to The address whose temporary pull allowance should have been consumed.
     /// @param token The token whose temporary allowance and custody delta are checked.
     /// @param custody The pre-call ERC-20 custody snapshot returned by `_beforeTransferTo`.
-    /// @param authorizedAmount The maximum ERC-20 debit authorized for this call.
+    /// @param authorizedAmount The exact ERC-20 debit authorized for this call.
     function _afterTransferTo(
         address to,
         address token,
@@ -1350,8 +1369,8 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
             revert JBMultiTerminal_TemporaryAllowanceNotConsumed({token: token, spender: to, allowance: allowance});
         }
 
-        // Verify the terminal was not debited by more than the authorized pull amount.
-        _verifyCustodyDebit({token: token, custody: custody, authorizedAmount: authorizedAmount});
+        // Verify the terminal was debited by the exact authorized pull amount.
+        _verifyCustodyDebit({token: token, custody: custody, authorizedAmount: authorizedAmount, exact: true});
     }
 
     /// @notice Logic to be triggered before transferring tokens from this terminal.
@@ -2273,7 +2292,7 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
             // shared terminal custody, even if a callback reenters with a deposit.
             JBCustodySnapshot memory custody = _snapshotCustody(token);
             IERC20(token).safeTransfer({to: to, value: amount});
-            _verifyCustodyDebit({token: token, custody: custody, authorizedAmount: amount});
+            _verifyCustodyDebit({token: token, custody: custody, authorizedAmount: amount, exact: false});
 
             return;
         }
@@ -2613,12 +2632,23 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
         }
     }
 
-    /// @notice Verifies that an outbound ERC-20 operation did not debit more than `authorizedAmount` from terminal
-    /// custody, accounting for any legitimate nested deposits or outbound transfers during callbacks.
+    /// @notice Verifies that an outbound ERC-20 operation debited terminal custody within bounds (or by the exact
+    /// authorized amount for pull-based paths), accounting for legitimate nested deposits or outbound transfers during
+    /// callbacks.
     /// @param token The token being transferred out.
     /// @param custody The snapshot captured before the outbound operation.
-    /// @param authorizedAmount The maximum debit authorized for this operation.
-    function _verifyCustodyDebit(address token, JBCustodySnapshot memory custody, uint256 authorizedAmount) private {
+    /// @param authorizedAmount The debit authorized for this operation (exact requirement when `exact` is true, upper
+    /// bound otherwise).
+    /// @param exact Whether the observed custody debit must equal `authorizedAmount` exactly (required for pull-based
+    /// allowance paths so self-transfers or no-op pulls cannot spoof consumption).
+    function _verifyCustodyDebit(
+        address token,
+        JBCustodySnapshot memory custody,
+        uint256 authorizedAmount,
+        bool exact
+    )
+        private
+    {
         // Native ETH transfers cannot over-debit beyond `msg.value` or `Address.sendValue`.
         if (token == JBConstants.NATIVE_TOKEN) return;
 
@@ -2628,18 +2658,20 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
         uint256 expectedFloor = custody.balanceBefore + netInbound;
         uint256 balancePlusNestedOutbound = balanceAfter + netNestedOutbound;
 
+        uint256 actualDebit;
         if (balancePlusNestedOutbound < expectedFloor) {
-            uint256 actualDebit;
             // Guarded by the comparison above.
             unchecked {
                 actualDebit = expectedFloor - balancePlusNestedOutbound;
             }
-            if (actualDebit > authorizedAmount) {
-                revert JBMultiTerminal_UnexpectedTransferDebit({
-                    token: token, expected: authorizedAmount, actual: actualDebit
-                });
-            }
-            _addTCustody({token: token, seed: _TOUTBOUND_SLOT_SEED, amount: actualDebit});
         }
+
+        if (actualDebit > authorizedAmount || (exact && actualDebit != authorizedAmount)) {
+            revert JBMultiTerminal_UnexpectedTransferDebit({
+                token: token, expected: authorizedAmount, actual: actualDebit
+            });
+        }
+
+        if (actualDebit != 0) _addTCustody({token: token, seed: _TOUTBOUND_SLOT_SEED, amount: actualDebit});
     }
 }
