@@ -50,6 +50,9 @@ contract JBTerminalStore is IJBTerminalStore {
     /// @notice Thrown when a token's decimals are outside the supported range.
     error JBTerminalStore_AccountingContextDecimalsOutOfRange(address token, uint256 decimals);
 
+    /// @notice Thrown when removing an accounting context for a token that is not registered on the terminal.
+    error JBTerminalStore_AccountingContextNotFound(uint256 projectId, address terminal, address token);
+
     /// @notice Thrown when the project's current ruleset does not allow adding accounting contexts.
     error JBTerminalStore_AddingAccountingContextNotAllowed(uint256 projectId, uint256 rulesetId, address terminal);
 
@@ -64,6 +67,12 @@ contract JBTerminalStore is IJBTerminalStore {
 
     /// @notice Thrown when a hook specification asks to forward more than the amount paid.
     error JBTerminalStore_InvalidAmountToForwardHook(uint256 amount, uint256 paidAmount);
+
+    /// @notice Thrown when adding an accounting context would exceed the per-project terminal limit.
+    error JBTerminalStore_MaxAccountingContextsReached(uint256 projectId, address terminal, uint256 max);
+
+    /// @notice Thrown when removing an accounting context whose project balance is still non-zero.
+    error JBTerminalStore_NonZeroBalance(uint256 projectId, address terminal, address token, uint256 balance);
 
     /// @notice Thrown when a hook specification is flagged as a no-op but carries a non-zero amount.
     error JBTerminalStore_NoopHookSpecHasAmount(uint256 amount);
@@ -82,6 +91,16 @@ contract JBTerminalStore is IJBTerminalStore {
 
     /// @notice Thrown when an accounting context's currency is zero.
     error JBTerminalStore_ZeroAccountingContextCurrency(address token);
+
+    /// @notice Thrown when an accounting context specifies the zero address as its token.
+    error JBTerminalStore_ZeroToken();
+
+    //*********************************************************************//
+    // ------------------------- public constants ------------------------ //
+    //*********************************************************************//
+
+    /// @notice The maximum number of accounting contexts a project may have registered on a single terminal.
+    uint256 public constant override MAX_ACCOUNTING_CONTEXTS = 32;
 
     //*********************************************************************//
     // -------------------------- internal constants --------------------- //
@@ -212,6 +231,9 @@ contract JBTerminalStore is IJBTerminalStore {
         for (uint256 i; i < contexts.length;) {
             JBAccountingContext calldata context = contexts[i];
 
+            // Reject the zero address because it is used as the unset-context sentinel.
+            if (context.token == address(0)) revert JBTerminalStore_ZeroToken();
+
             // Make sure the token accounting context isn't already set.
             if (_accountingContextForTokenOf[msg.sender][projectId][context.token].token != address(0)) {
                 revert JBTerminalStore_AccountingContextAlreadySet({token: context.token});
@@ -260,6 +282,13 @@ contract JBTerminalStore is IJBTerminalStore {
 
             // Make sure the currency is non-zero.
             if (context.currency == 0) revert JBTerminalStore_ZeroAccountingContextCurrency({token: context.token});
+
+            // Bound the number of active accounting contexts per project on a terminal so surplus scans stay bounded.
+            if (_accountingContextsOf[msg.sender][projectId].length >= MAX_ACCOUNTING_CONTEXTS) {
+                revert JBTerminalStore_MaxAccountingContextsReached({
+                    projectId: projectId, terminal: msg.sender, max: MAX_ACCOUNTING_CONTEXTS
+                });
+            }
 
             // Store the accounting context.
             _accountingContextForTokenOf[msg.sender][projectId][context.token] = context;
@@ -495,6 +524,50 @@ contract JBTerminalStore is IJBTerminalStore {
 
         // Store the new used payout limit.
         usedPayoutLimitOf[msg.sender][projectId][token][ruleset.cycleNumber][currency] = usedPayoutLimit + amount;
+    }
+
+    /// @notice Removes an accounting context for a terminal's project token once its balance is zero.
+    /// @dev Uses `msg.sender` as the terminal address and swap-and-pops the token from `_accountingContextsOf` to keep
+    /// surplus iteration bounded.
+    /// @param projectId The ID of the project.
+    /// @param token The token whose accounting context is being removed.
+    function recordRemovedAccountingContextOf(uint256 projectId, address token) external override {
+        // The token must have an active accounting context on this terminal.
+        if (_accountingContextForTokenOf[msg.sender][projectId][token].token == address(0)) {
+            revert JBTerminalStore_AccountingContextNotFound({projectId: projectId, terminal: msg.sender, token: token});
+        }
+
+        // Only zero-balance tokens can be retired so recorded funds cannot be orphaned from surplus accounting.
+        uint256 balance = balanceOf[msg.sender][projectId][token];
+        if (balance != 0) {
+            revert JBTerminalStore_NonZeroBalance({
+                projectId: projectId, terminal: msg.sender, token: token, balance: balance
+            });
+        }
+
+        // Clear the per-token lookup entry.
+        delete _accountingContextForTokenOf[msg.sender][projectId][token];
+
+        // Swap-and-pop the matching entry from the enumerable accounting context list.
+        JBAccountingContext[] storage contexts = _accountingContextsOf[msg.sender][projectId];
+        uint256 length = contexts.length;
+        for (uint256 i; i < length;) {
+            if (contexts[i].token == token) {
+                uint256 lastIndex;
+                // Guarded by `i < length`, so `length >= 1`.
+                unchecked {
+                    lastIndex = length - 1;
+                }
+                if (i != lastIndex) {
+                    contexts[i] = contexts[lastIndex];
+                }
+                contexts.pop();
+                break;
+            }
+            unchecked {
+                ++i;
+            }
+        }
     }
 
     /// @notice Records a terminal migration — zeros out the project's balance and returns the amount moved to

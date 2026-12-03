@@ -1,80 +1,115 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.28;
 
+import {mulDiv} from "@prb/math/src/Common.sol";
+
 import {IJBFeeTerminal} from "../interfaces/IJBFeeTerminal.sol";
 import {JBFee} from "../structs/JBFee.sol";
+import {JBHeldFeeBucket} from "../structs/JBHeldFeeBucket.sol";
+import {JBHeldFeeQueue} from "../structs/JBHeldFeeQueue.sol";
 import {JBConstants} from "./JBConstants.sol";
-import {JBFees} from "./JBFees.sol";
 
-/// @notice Held-fee storage operations for `JBMultiTerminal`.
-/// @dev An internal library: the compiler inlines it into the terminal. It was external while EIP-170 bound. Storage
-/// refs are passed as parameters so the library reads/writes the caller's mappings.
+/// @notice Day-bucketed held-fee queue operations for `JBMultiTerminal`.
+/// @dev Coalesces held fees into daily unlock buckets (`currentDay + 29`, guaranteeing at least 28 full days of hold)
+/// linked in chronological order, storing exact withheld fee amounts and beneficiaries per bucket. Returning held fees
+/// scans only the 29-day locked window directly, keeping gas strictly O(1) regardless of historical queue depth.
 library JBHeldFees {
-    error JBHeldFees_OverflowAlert(uint256 value, uint256 limit);
+    /// @notice Number of day boundaries added to the current UTC day when computing a held fee's unlock day.
+    /// @dev Adding 29 days ensures every held fee remains locked for at least 28 full days regardless of the time of
+    /// day it was recorded.
+    uint32 internal constant FEE_HOLDING_DAYS = 29;
 
-    /// @notice Records a held fee.
-    /// @dev The record stores the gross amount in a `uint224`; a larger amount reverts rather than truncating.
-    /// @param heldFeesOf The terminal's held-fee storage mapping.
+    /// @notice Records a held fee into the current day's unlock bucket, coalescing with any existing entries for that
+    /// unlock day and beneficiary and linking the bucket at the queue tail if needed.
+    /// @dev Returns `false` without mutating storage if the unlock day's bucket is already active for a different
+    /// beneficiary so callers can settle immediately without merging or overwriting another beneficiary's claim.
+    /// @param heldFeeQueueOf The terminal's per-project/token held-fee queue mapping.
+    /// @param heldFeeBucketOf The terminal's per-project/token/unlock-day bucket mapping.
     /// @param projectId The ID of the project holding the fee.
     /// @param token The token the fee is held in.
-    /// @param amount The gross amount the fee will be taken from.
-    /// @param beneficiary The address that will receive fee project tokens when the fee is processed.
-    /// @param unlockTimestamp When the fee can be processed.
+    /// @param netAmount The post-fee net outflow amount backed by this held fee.
+    /// @param feeAmount The exact withheld fee amount to hold.
+    /// @param beneficiary The address that receives fee-project tokens when this fee is processed.
     /// @param caller The address that triggered the hold, forwarded into the `HoldFee` event.
+    /// @return held Whether the fee was recorded in the unlock-day bucket (`false` on same-day beneficiary conflict).
     function hold(
-        mapping(uint256 => mapping(address => JBFee[])) storage heldFeesOf,
+        mapping(uint256 => mapping(address => JBHeldFeeQueue)) storage heldFeeQueueOf,
+        mapping(uint256 => mapping(address => mapping(uint32 => JBHeldFeeBucket))) storage heldFeeBucketOf,
         uint256 projectId,
         address token,
-        uint256 amount,
+        uint256 netAmount,
+        uint256 feeAmount,
         address beneficiary,
-        uint256 unlockTimestamp,
         address caller
     )
         internal
+        returns (bool held)
     {
-        if (amount > type(uint224).max) revert JBHeldFees_OverflowAlert({value: amount, limit: type(uint224).max});
+        // Skip empty fees so zero-fee dust outflows never create bucket entries or dust liability.
+        if (feeAmount == 0) return true;
 
-        heldFeesOf[projectId][token].push(
-            JBFee({
-                // forge-lint: disable-next-line(unsafe-typecast)
-                amount: uint224(amount),
-                beneficiary: beneficiary,
-                // forge-lint: disable-next-line(unsafe-typecast)
-                unlockTimestamp: uint48(unlockTimestamp)
-            })
-        );
+        // Compute the unlock day as `currentDay + 29` to guarantee at least 28 full days of lock.
+        // forge-lint: disable-next-line(unsafe-typecast)
+        uint32 unlockDay = uint32((block.timestamp / 1 days) + FEE_HOLDING_DAYS);
+
+        // Update the unlock day's bucket in a scoped block so temporaries do not stay live across queue linking.
+        {
+            JBHeldFeeBucket storage bucket = heldFeeBucketOf[projectId][token][unlockDay];
+            uint256 currentFeeAmount = bucket.feeAmount;
+
+            // Do not coalesce fees belonging to different beneficiaries into the same bucket; let the caller settle
+            // this fee immediately to preserve every beneficiary's exact entitlement.
+            if (currentFeeAmount != 0 && bucket.beneficiary != beneficiary) return false;
+
+            // Accumulate exact net and withheld fee amounts using checked `uint256` arithmetic so full 36-decimal
+            // token balances are supported without narrow bucket caps.
+            bucket.netAmount += netAmount;
+            bucket.feeAmount = currentFeeAmount + feeAmount;
+            if (currentFeeAmount == 0) bucket.beneficiary = beneficiary;
+        }
+
+        // Link the unlock day at the tail of the chronological queue if it is not already the tail.
+        {
+            JBHeldFeeQueue storage queue = heldFeeQueueOf[projectId][token];
+            uint32 tailDay = queue.tailDay;
+            if (tailDay == 0) {
+                queue.headDay = unlockDay;
+                queue.tailDay = unlockDay;
+            } else if (unlockDay != tailDay) {
+                heldFeeBucketOf[projectId][token][tailDay].nextDay = unlockDay;
+                queue.tailDay = unlockDay;
+            }
+        }
 
         // Emit through the interface qualifier so the event topic matches what `IJBFeeTerminal` declares.
         emit IJBFeeTerminal.HoldFee({
             projectId: projectId,
             token: token,
-            amount: amount,
+            amount: netAmount + feeAmount,
             fee: JBConstants.STANDARD_FEE,
             beneficiary: beneficiary,
             caller: caller
         });
+
+        return true;
     }
 
-    /// @notice Returns held fees back to a project's balance based on the specified incoming amount.
-    /// @dev Walks unprocessed held fees in storage order. For each fee, checks if the incoming `amount` covers
-    /// the original net payout (gross minus fee). If yes, the fee is fully credited back and the entry is
-    /// tombstoned by advancing the index. If only part of the fee can be refunded, the entry's stored gross
-    /// amount is shrunk in place using the back-calculated fee so a future top-up can still settle the remainder.
-    /// @dev Partial refunds use `standardFeeAmountResultingIn` so repaying a dust amount cannot both credit the
-    /// payer project and leave the fee project owed the 1-unit minimum fee. Reads `caller` from a parameter
-    /// instead of `msg.sender` because the library is inlined into the terminal — `msg.sender`
-    /// here is the original external caller of the terminal, not the meta-tx-aware caller the terminal would
-    /// emit. The terminal passes `_msgSender()` so the event carries the meta-tx sender as intended.
-    /// @param heldFeesOf The terminal's held-fee storage mapping.
-    /// @param nextHeldFeeIndexOf The terminal's per-project/token next-index storage mapping.
+    /// @notice Returns locked held fees back to a project's balance based on the specified incoming amount.
+    /// @dev Scans only the live 29-day locked window `[max(headDay, currentDay + 1) .. min(tailDay, currentDay + 29)]`
+    /// directly by unlock day, bounding execution to at most 29 iterations regardless of how many older unlocked
+    /// buckets remain queued for processing.
+    /// @dev Partial refunds floor `bucket.feeAmount * leftoverAmount / bucket.netAmount`, guaranteeing cumulative
+    /// refunds never exceed the exact fee withheld.
+    /// @param heldFeeQueueOf The terminal's per-project/token held-fee queue mapping.
+    /// @param heldFeeBucketOf The terminal's per-project/token/unlock-day bucket mapping.
     /// @param projectId The project to return held fees to.
     /// @param token The token that the held fees are in.
     /// @param amount The incoming amount available to match against held fees.
     /// @param caller The address that triggered the return, forwarded into the `ReturnHeldFees` event.
     /// @return returnedFees The total fee amount returned to the project (sum of fully and partially refunded fees).
     function returnHeldFees(
-        mapping(uint256 => mapping(address => JBFee[])) storage heldFeesOf,
-        mapping(uint256 => mapping(address => uint256)) storage nextHeldFeeIndexOf,
+        mapping(uint256 => mapping(address => JBHeldFeeQueue)) storage heldFeeQueueOf,
+        mapping(uint256 => mapping(address => mapping(uint32 => JBHeldFeeBucket))) storage heldFeeBucketOf,
         uint256 projectId,
         address token,
         uint256 amount,
@@ -83,78 +118,42 @@ library JBHeldFees {
         internal
         returns (uint256 returnedFees)
     {
-        // The first slot not yet returned, processed, or forgiven. Earlier slots are tombstones and skipped.
-        uint256 startIndex = nextHeldFeeIndexOf[projectId][token];
+        JBHeldFeeQueue storage queue = heldFeeQueueOf[projectId][token];
+        mapping(uint32 => JBHeldFeeBucket) storage buckets = heldFeeBucketOf[projectId][token];
+        uint32 headDay = queue.headDay;
 
-        // Upper bound for the loop. Returning held fees never appends new entries, so the live length is fixed
-        // for the duration of this call.
-        uint256 numberOfHeldFees = heldFeesOf[projectId][token].length;
+        // No queued buckets — return early.
+        if (headDay == 0) return 0;
 
-        // No live entries — nothing to refund. Early return keeps the gas cost predictable for projects that
-        // never held a fee.
-        if (startIndex >= numberOfHeldFees) return 0;
+        // Restrict the scan to buckets that are still locked (`unlockDay >= currentDay + 1`).
+        uint32 startDay;
+        uint32 endDay;
+        bool queueAllLocked;
+        {
+            // forge-lint: disable-next-line(unsafe-typecast)
+            uint32 currentDay = uint32(block.timestamp / 1 days);
+            uint32 minLockedDay = currentDay + 1;
+            uint32 maxLockedDay = currentDay + FEE_HOLDING_DAYS;
+            uint32 tailDay = queue.tailDay;
 
-        // Tracks how much of the incoming `amount` is still available to match against further held fees as the
-        // loop consumes them. Initialized to the full incoming amount.
-        uint256 leftoverAmount = amount;
-
-        // Tracks how far the live-entry window has advanced. Only persisted if it actually moves, to avoid an
-        // unnecessary SSTORE when the loop ends without fully refunding any fee.
-        uint256 newStartIndex = startIndex;
-
-        for (uint256 i = startIndex; i < numberOfHeldFees;) {
-            // Stop early once the incoming amount has been fully consumed. Remaining held fees stay live and
-            // can be refunded by a future top-up.
-            if (leftoverAmount == 0) break;
-
-            // Snapshot the held fee into memory so subsequent reads (`.amount`) don't re-fetch from storage.
-            JBFee memory heldFee = heldFeesOf[projectId][token][i];
-
-            // Recompute the standard fee that was originally withheld from this entry's gross amount.
-            uint256 feeAmount = JBFees.standardFeeAmountFrom(heldFee.amount);
-
-            // The net amount that originally left the project after the fee was withheld — the deposit threshold
-            // this incoming amount must clear to fully release the fee.
-            uint256 amountPaidOut = heldFee.amount - feeAmount;
-
-            if (leftoverAmount >= amountPaidOut) {
-                // Full refund: the incoming amount covers everything the project paid out for this entry, so
-                // the whole fee comes back. Consume `amountPaidOut` from `leftoverAmount` and advance the
-                // tombstone window past this slot.
-                unchecked {
-                    leftoverAmount -= amountPaidOut;
-                    returnedFees += feeAmount;
-                }
-                newStartIndex = i + 1;
-            } else {
-                // Partial refund: only some of the original payout has been redeposited. Back-calculate the
-                // fee that corresponds to the remaining net amount (using `standardFeeAmountResultingIn` so
-                // the fee project never gets shorted on dust). Shrink the stored gross amount by both the
-                // refunded net and its fee, leaving the slot live so the leftover can be refunded later.
-                feeAmount = JBFees.standardFeeAmountResultingIn(leftoverAmount);
-                unchecked {
-                    // `JBFee.amount` is `uint224`; the subtraction operand is `uint256`. Narrow the operand to
-                    // `uint224` for the in-place update. The held gross amount was itself stored as `uint224`
-                    // and the partial refund is bounded above by it, so the narrowed subtrahend always fits.
-                    // forge-lint: disable-next-line(unsafe-typecast)
-                    heldFeesOf[projectId][token][i].amount -= uint224(leftoverAmount + feeAmount);
-                    returnedFees += feeAmount;
-                }
-                // All of the incoming amount has been matched — exit the loop next iteration.
-                leftoverAmount = 0;
-            }
-            unchecked {
-                ++i;
-            }
+            startDay = headDay > minLockedDay ? headDay : minLockedDay;
+            endDay = tailDay < maxLockedDay ? tailDay : maxLockedDay;
+            queueAllLocked = headDay >= minLockedDay;
         }
 
-        // Persist the new tombstone boundary only if any entry was fully refunded — partial refunds leave the
-        // boundary alone so they can be revisited.
-        if (startIndex != newStartIndex) nextHeldFeeIndexOf[projectId][token] = newStartIndex;
+        // Every queued bucket has already unlocked for processing, so none are refundable.
+        if (startDay > endDay) return 0;
 
-        // Emit through the interface qualifier so the event topic matches what `IJBFeeTerminal` declares. The
-        // log surfaces under the calling terminal's address, so off-chain
-        // consumers filter on the terminal as usual.
+        // Walk at most 29 day slots directly by unlock day.
+        uint256 leftoverAmount;
+        (returnedFees, leftoverAmount) =
+            _refundWindow({buckets: buckets, startDay: startDay, endDay: endDay, amount: amount});
+
+        // If the queue contains no older unlocked buckets, trim leading zeroed buckets (at most 29) so a fully
+        // refunded queue clears `headDay`/`tailDay` immediately and frees storage.
+        if (queueAllLocked) _trimRefundedHead({queue: queue, buckets: buckets, headDay: headDay});
+
+        // Emit through the interface qualifier so the event topic matches what `IJBFeeTerminal` declares.
         emit IJBFeeTerminal.ReturnHeldFees({
             projectId: projectId,
             token: token,
@@ -165,16 +164,20 @@ library JBHeldFees {
         });
     }
 
-    /// @notice Returns up to `count` held fees for a project/token, starting from the next unprocessed index.
-    /// @param heldFeesOf The terminal's held-fee storage mapping (project => token => array).
-    /// @param nextHeldFeeIndexOf The terminal's per-project/token next-index storage mapping.
+    /// @notice Returns live held-fee buckets found within the first `count` queued unlock-day buckets for a
+    /// project/token, walking the queue from `headDay`.
+    /// @dev Bounds traversal by visited nodes (`visited < count`) so linked zeroed buckets cannot cause unbounded
+    /// scanning.
+    /// @param heldFeeQueueOf The terminal's per-project/token held-fee queue mapping.
+    /// @param heldFeeBucketOf The terminal's per-project/token/unlock-day bucket mapping.
     /// @param projectId The ID of the project to read held fees for.
     /// @param token The token the fees are denominated in.
-    /// @param count The maximum number of held fees to return.
-    /// @return heldFees A view-only copy of the unprocessed held fees, in storage order.
+    /// @param count The maximum number of queued unlock-day buckets to inspect.
+    /// @return heldFees A view-only copy of the live held-fee buckets found within the inspected prefix, in unlock-day
+    /// order.
     function viewHeldFees(
-        mapping(uint256 => mapping(address => JBFee[])) storage heldFeesOf,
-        mapping(uint256 => mapping(address => uint256)) storage nextHeldFeeIndexOf,
+        mapping(uint256 => mapping(address => JBHeldFeeQueue)) storage heldFeeQueueOf,
+        mapping(uint256 => mapping(address => mapping(uint32 => JBHeldFeeBucket))) storage heldFeeBucketOf,
         uint256 projectId,
         address token,
         uint256 count
@@ -183,33 +186,137 @@ library JBHeldFees {
         view
         returns (JBFee[] memory heldFees)
     {
-        // The first slot not yet returned, processed, or forgiven. Slots before this are tombstones (zeroed by
-        // `processHeldFeesOf` / `returnHeldFees`) and must be skipped so callers only see live fees.
-        uint256 startIndex = nextHeldFeeIndexOf[projectId][token];
+        uint32 headDay = heldFeeQueueOf[projectId][token].headDay;
+        if (headDay == 0 || count == 0) return new JBFee[](0);
 
-        // Total entries ever appended for this project/token (live + tombstoned). Used as the upper bound when
-        // bounding `count`.
-        uint256 numberOfHeldFees = heldFeesOf[projectId][token].length;
+        mapping(uint32 => JBHeldFeeBucket) storage buckets = heldFeeBucketOf[projectId][token];
 
-        // Nothing live to return — either the array was never populated, or every entry has already been processed
-        // since the last full-array delete. Return an empty array so callers can branch on `.length == 0`.
-        if (startIndex >= numberOfHeldFees) return new JBFee[](0);
-
-        // Cap `count` to the number of live entries so we don't index past `length`. Keeps the common
-        // "ask for more than there is" case from over-allocating the return buffer.
-        if (startIndex + count > numberOfHeldFees) count = numberOfHeldFees - startIndex;
-
-        // Allocate the return buffer at exactly the size we'll fill — saves the caller from filtering trailing
-        // empty entries.
-        heldFees = new JBFee[](count);
-
-        // Copy live entries from storage into the return buffer. `++i` is unchecked because `i < count` already
-        // bounds it well below `type(uint256).max`.
-        for (uint256 i; i < count;) {
-            heldFees[i] = heldFeesOf[projectId][token][startIndex + i];
-            unchecked {
-                ++i;
+        // First pass: count live (non-zero) buckets while inspecting at most `count` queued nodes so linked zeroed
+        // buckets cannot cause unbounded scanning.
+        uint256 matched;
+        uint256 visited;
+        uint32 day = headDay;
+        while (day != 0 && visited < count) {
+            JBHeldFeeBucket storage bucket = buckets[day];
+            if (bucket.feeAmount != 0) {
+                unchecked {
+                    ++matched;
+                }
             }
+            day = bucket.nextDay;
+            unchecked {
+                ++visited;
+            }
+        }
+
+        heldFees = new JBFee[](matched);
+        if (matched == 0) return heldFees;
+
+        // Second pass: populate `JBFee` structs in chronological unlock-day order over the same bounded prefix.
+        uint256 index;
+        visited = 0;
+        day = headDay;
+        while (day != 0 && visited < count && index < matched) {
+            JBHeldFeeBucket storage bucket = buckets[day];
+            uint256 bucketFee = bucket.feeAmount;
+            if (bucketFee != 0) {
+                uint256 grossAmount = bucket.netAmount + bucketFee;
+                // Clamp to `uint224.max` when projecting into `JBFee` so large 36-decimal buckets never truncate.
+                // forge-lint: disable-next-line(unsafe-typecast)
+                uint224 viewAmount = grossAmount > type(uint224).max ? type(uint224).max : uint224(grossAmount);
+                heldFees[index] = JBFee({
+                    amount: viewAmount,
+                    beneficiary: bucket.beneficiary,
+                    // forge-lint: disable-next-line(unsafe-typecast)
+                    unlockTimestamp: uint48(uint256(day) * 1 days)
+                });
+                unchecked {
+                    ++index;
+                }
+            }
+            day = bucket.nextDay;
+            unchecked {
+                ++visited;
+            }
+        }
+    }
+
+    /// @notice Refunds locked buckets across `[startDay .. endDay]` (at most 29 days).
+    /// @param buckets The per-unlock-day bucket mapping for a project and token.
+    /// @param startDay The first locked unlock day to inspect.
+    /// @param endDay The last locked unlock day to inspect.
+    /// @param amount The incoming amount available to match against locked buckets.
+    /// @return returnedFees The total fee amount returned across the scanned window.
+    /// @return leftoverAmount The unmatched remainder of `amount`.
+    function _refundWindow(
+        mapping(uint32 => JBHeldFeeBucket) storage buckets,
+        uint32 startDay,
+        uint32 endDay,
+        uint256 amount
+    )
+        private
+        returns (uint256 returnedFees, uint256 leftoverAmount)
+    {
+        leftoverAmount = amount;
+
+        for (uint32 day = startDay; day <= endDay;) {
+            if (leftoverAmount == 0) break;
+
+            JBHeldFeeBucket storage bucket = buckets[day];
+            uint256 bucketFee = bucket.feeAmount;
+            if (bucketFee != 0) {
+                uint256 bucketNet = bucket.netAmount;
+
+                if (leftoverAmount >= bucketNet) {
+                    // Full bucket refund: return the exact withheld fee and clear the bucket while preserving
+                    // `nextDay` so the linked list stays intact.
+                    unchecked {
+                        leftoverAmount -= bucketNet;
+                        returnedFees += bucketFee;
+                    }
+                    bucket.netAmount = 0;
+                    bucket.feeAmount = 0;
+                    bucket.beneficiary = address(0);
+                } else {
+                    // Partial refund: return the floored proportional share of the withheld fee so cumulative refunds
+                    // can never exceed `bucketFee`, and shrink both `netAmount` and `feeAmount` in place.
+                    uint256 partialFee = mulDiv({x: bucketFee, y: leftoverAmount, denominator: bucketNet});
+                    unchecked {
+                        // `leftoverAmount < bucketNet` guarantees `partialFee < bucketFee` and no underflow.
+                        bucket.netAmount = bucketNet - leftoverAmount;
+                        bucket.feeAmount = bucketFee - partialFee;
+                        returnedFees += partialFee;
+                    }
+                    leftoverAmount = 0;
+                }
+            }
+
+            unchecked {
+                ++day;
+            }
+        }
+    }
+
+    /// @notice Advances `queue.headDay` past leading zeroed buckets when the entire queue is within the locked window.
+    /// @param queue The project/token held-fee queue metadata.
+    /// @param buckets The per-unlock-day bucket mapping for the project and token.
+    /// @param headDay The initial `queue.headDay`.
+    function _trimRefundedHead(
+        JBHeldFeeQueue storage queue,
+        mapping(uint32 => JBHeldFeeBucket) storage buckets,
+        uint32 headDay
+    )
+        private
+    {
+        uint32 newHead = headDay;
+        while (newHead != 0 && buckets[newHead].feeAmount == 0) {
+            uint32 nextDay = buckets[newHead].nextDay;
+            delete buckets[newHead];
+            newHead = nextDay;
+        }
+        if (newHead != headDay) {
+            queue.headDay = newHead;
+            if (newHead == 0) queue.tailDay = 0;
         }
     }
 }

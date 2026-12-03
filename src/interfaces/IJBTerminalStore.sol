@@ -18,6 +18,9 @@ interface IJBTerminalStore {
     /// @notice The directory of terminals and controllers for projects.
     function DIRECTORY() external view returns (IJBDirectory);
 
+    /// @notice The maximum number of accounting contexts a project may have registered on a single terminal.
+    function MAX_ACCOUNTING_CONTEXTS() external view returns (uint256);
+
     /// @notice The contract that stores prices for each project.
     function PRICES() external view returns (IJBPrices);
 
@@ -303,6 +306,11 @@ interface IJBTerminalStore {
     )
         external
         returns (JBRuleset memory ruleset, uint256 amountPaidOut);
+
+    /// @notice Records the removal of an accounting context for a terminal's project token.
+    /// @param projectId The ID of the project.
+    /// @param token The token whose accounting context is being removed.
+    function recordRemovedAccountingContextOf(uint256 projectId, address token) external;
 
     /// @notice Records a terminal migration for a project.
     /// @param projectId The ID of the project to migrate.
