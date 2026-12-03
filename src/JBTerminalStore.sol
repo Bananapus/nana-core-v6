@@ -15,6 +15,7 @@ import {JBCashOuts} from "./libraries/JBCashOuts.sol";
 import {JBConstants} from "./libraries/JBConstants.sol";
 import {JBFixedPointNumber} from "./libraries/JBFixedPointNumber.sol";
 import {JBRulesetMetadataResolver} from "./libraries/JBRulesetMetadataResolver.sol";
+import {JBSealedFlags} from "./libraries/JBSealedFlags.sol";
 import {JBSurplus} from "./libraries/JBSurplus.sol";
 import {JBAccountingContext} from "./structs/JBAccountingContext.sol";
 import {JBBeforePayRecordedContext} from "./structs/JBBeforePayRecordedContext.sol";
@@ -50,7 +51,8 @@ contract JBTerminalStore is IJBTerminalStore {
     /// @notice Thrown when a token's decimals are outside the supported range.
     error JBTerminalStore_AccountingContextDecimalsOutOfRange(address token, uint256 decimals);
 
-    /// @notice Thrown when the project's current ruleset does not allow adding accounting contexts.
+    /// @notice Thrown when the project's current ruleset does not allow adding accounting contexts or adding accounting
+    /// contexts has been permanently sealed.
     error JBTerminalStore_AddingAccountingContextNotAllowed(uint256 projectId, uint256 rulesetId, address terminal);
 
     /// @notice Thrown when the used surplus allowance exceeds the amount the controller granted.
@@ -194,15 +196,19 @@ contract JBTerminalStore is IJBTerminalStore {
 
     /// @notice Registers which tokens a terminal can accept for a project, along with their decimal precision and
     /// currency. Called by the terminal when `addAccountingContextsFor` is invoked.
-    /// @dev Uses `msg.sender` as the terminal address. Reverts if the current ruleset disallows adding contexts.
+    /// @dev Uses `msg.sender` as the terminal address. Reverts if the current ruleset disallows adding contexts or if
+    /// `JBSealedFlags.ALLOW_ADD_ACCOUNTING_CONTEXT` is permanently sealed.
     /// @param projectId The ID of the project.
     /// @param contexts The accounting contexts to record.
     function recordAccountingContextOf(uint256 projectId, JBAccountingContext[] calldata contexts) external override {
         // Get a reference to the project's current ruleset.
         JBRuleset memory ruleset = RULESETS.currentOf(projectId);
 
-        // Make sure that if there's a ruleset, it allows adding accounting contexts.
-        if (ruleset.id != 0 && !ruleset.allowAddAccountingContext()) {
+        // Make sure adding accounting contexts is not permanently sealed, and when a current ruleset exists, that it
+        // allows adding accounting contexts.
+        if (ruleset.id != 0
+                ? !ruleset.allowAddAccountingContext()
+                : (RULESETS.sealedFlagsOf(projectId) & JBSealedFlags.ALLOW_ADD_ACCOUNTING_CONTEXT) != 0) {
             revert JBTerminalStore_AddingAccountingContextNotAllowed({
                 projectId: projectId, rulesetId: ruleset.id, terminal: msg.sender
             });

@@ -119,7 +119,7 @@ contract JBDirectory is JBPermissioned, Ownable, IJBDirectory {
         // Permanently block future controller changes in the directory singleton.
         setControllerSealedOf[projectId] = true;
 
-        emit SealController({projectId: projectId, caller: msg.sender});
+        emit SealController({projectId: projectId, caller: _msgSender()});
     }
 
     /// @notice Permanently seals a project's terminal list so `setTerminalsOf` and implicit terminal additions in
@@ -134,7 +134,7 @@ contract JBDirectory is JBPermissioned, Ownable, IJBDirectory {
         // Permanently block future terminal replacements or additions in the directory singleton.
         setTerminalsSealedOf[projectId] = true;
 
-        emit SealTerminals({projectId: projectId, caller: msg.sender});
+        emit SealTerminals({projectId: projectId, caller: _msgSender()});
     }
 
     /// @notice Assign a new controller to a project. The controller dictates how the project's terminals interact with
@@ -192,6 +192,12 @@ contract JBDirectory is JBPermissioned, Ownable, IJBDirectory {
                 && currentController.supportsInterface(type(IJBMigratable).interfaceId)
         ) {
             IJBMigratable(address(currentController)).migrate({projectId: projectId, to: controller});
+        }
+
+        // Re-check the controller seal after external migration callbacks in case either callback sealed the
+        // controller during the handoff.
+        if (setControllerSealedOf[projectId]) {
+            revert JBDirectory_SetControllerNotAllowed({projectId: projectId});
         }
 
         // Set the new controller after migration completes.
@@ -430,15 +436,17 @@ contract JBDirectory is JBPermissioned, Ownable, IJBDirectory {
     // -------------------------- internal views ------------------------- //
     //*********************************************************************//
 
-    /// @notice Reverts unless `msg.sender` is the project's owner or its currently registered controller.
+    /// @notice Reverts unless the caller is the project's owner (via `_msgSender()`) or its currently registered
+    /// controller (via `msg.sender`).
     /// @dev Excludes delegated operators (including `ROOT`) so irreversible seals cannot be triggered by operators.
     /// @param projectId The ID of the project to authorize against.
     function _requireOwnerOrController(uint256 projectId) internal view {
         address controller = address(controllerOf[projectId]);
+        address sender = _msgSender();
 
         // Guard against an unset zero controller matching a zero sender, then check project NFT ownership.
-        if ((controller == address(0) || msg.sender != controller) && msg.sender != PROJECTS.ownerOf(projectId)) {
-            revert JBDirectory_OnlyProjectOwnerOrController({projectId: projectId, caller: msg.sender});
+        if ((controller == address(0) || msg.sender != controller) && sender != PROJECTS.ownerOf(projectId)) {
+            revert JBDirectory_OnlyProjectOwnerOrController({projectId: projectId, caller: sender});
         }
     }
 }
