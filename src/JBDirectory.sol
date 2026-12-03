@@ -270,10 +270,12 @@ contract JBDirectory is JBPermissioned, Ownable, IJBDirectory {
         // Keep a reference to the primary terminal for the provided project ID and token.
         IJBTerminal primaryTerminal = _primaryTerminalOf[projectId][token];
 
-        // If a primary terminal for the token was explicitly set and it's one of the project's terminals, return it.
+        // If a primary terminal for the token was explicitly set, is still one of the project's terminals, and still
+        // accepts the token, return it.
         if (
             primaryTerminal != IJBTerminal(address(0))
                 && isTerminalOf({projectId: projectId, terminal: primaryTerminal})
+                && primaryTerminal.accountingContextForTokenOf({projectId: projectId, token: token}).token != address(0)
         ) {
             return primaryTerminal;
         }
