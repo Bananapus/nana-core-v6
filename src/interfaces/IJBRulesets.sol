@@ -40,13 +40,6 @@ interface IJBRulesets {
         address caller
     );
 
-    /// @notice A ruleset's weight cache was updated.
-    /// @param projectId The ID of the project whose weight cache was updated.
-    /// @param weight The cached weight value.
-    /// @param weightCutMultiple The weight cut multiple used for caching.
-    /// @param caller The address that updated the weight cache.
-    event WeightCacheUpdated(uint256 projectId, uint112 weight, uint256 weightCutMultiple, address caller);
-
     /// @notice Returns an array of rulesets for a project, sorted from latest to earliest.
     /// @param projectId The ID of the project to get rulesets of.
     /// @param startingId The ID of the ruleset to begin with. If 0, the latest ruleset is used.
@@ -86,26 +79,22 @@ interface IJBRulesets {
         returns (uint256 start);
 
     /// @notice Derives the weight from the base ruleset's parameters, accounting for weight cuts over elapsed cycles.
-    /// @param projectId The ID of the project.
     /// @param baseRulesetStart The start time of the base ruleset.
     /// @param baseRulesetDuration The duration of the base ruleset.
     /// @param baseRulesetWeight The weight of the base ruleset.
     /// @param baseRulesetWeightCutPercent The weight cut percent of the base ruleset, out of
     /// `JBConstants.MAX_WEIGHT_CUT_PERCENT`.
-    /// @param baseRulesetCacheId The cache ID of the base ruleset.
     /// @param start The start time to derive the weight for.
     /// @return weight The derived weight.
     function deriveWeightFrom(
-        uint256 projectId,
         uint256 baseRulesetStart,
         uint256 baseRulesetDuration,
         uint256 baseRulesetWeight,
         uint256 baseRulesetWeightCutPercent,
-        uint256 baseRulesetCacheId,
         uint256 start
     )
         external
-        view
+        pure
         returns (uint256 weight);
 
     /// @notice Returns a specific ruleset for a project by its ID.
@@ -172,10 +161,4 @@ interface IJBRulesets {
     )
         external
         returns (JBRuleset memory ruleset);
-
-    /// @notice Updates the weight cache for a specific ruleset to allow efficient weight derivation over many cycles.
-    /// @param projectId The ID of the project to update the weight cache for.
-    /// @param rulesetId The ID of the ruleset to update the cache for. This should be the ruleset that currentOf()
-    /// actually uses, which may differ from latestRulesetIdOf if the latest was rejected by an approval hook.
-    function updateRulesetWeightCache(uint256 projectId, uint256 rulesetId) external;
 }
