@@ -49,6 +49,8 @@ interface IJBCashOutTerminal is IJBTerminal {
     );
 
     /// @notice Simulates cashing out project tokens from this terminal without modifying state.
+    /// @dev Returns gross `reclaimAmount` before protocol fees. Use `previewCashOutSettlementFrom` for exact protocol
+    /// fee (`feeAmount`) and net beneficiary delivery (`deliveredOutput`).
     /// @param holder The address cashing out tokens.
     /// @param projectId The ID of the project cashing out tokens.
     /// @param cashOutCount The number of project tokens to cash out.
@@ -56,8 +58,8 @@ interface IJBCashOutTerminal is IJBTerminal {
     /// @param beneficiary The address that would receive the reclaimed tokens.
     /// @param metadata Extra data to send to the data hook and cash out hooks.
     /// @return ruleset The project's current ruleset.
-    /// @return reclaimAmount The net amount of terminal tokens that would be delivered to `beneficiary` after any
-    /// applicable protocol fee.
+    /// @return reclaimAmount The gross amount of terminal tokens that would be reclaimed from the project's surplus
+    /// before protocol fees.
     /// @return cashOutTaxRate The cash out tax rate that would be applied.
     /// @return hookSpecifications Any cash out hook specifications from the data hook.
     function previewCashOutFrom(

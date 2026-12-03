@@ -1164,10 +1164,11 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
         });
     }
 
-    /// @notice Simulates a cash out without modifying state to preview how many terminal tokens a beneficiary would
-    /// receive after protocol fees.
-    /// @dev Shares fee and `feeFreeSurplusOf` logic with `cashOutTokensOf` via `_computeCashOutFee` so previewed net
-    /// output matches execution.
+    /// @notice Simulates a cash out without modifying state to preview the gross amount of terminal tokens reclaimed
+    /// from the project's surplus before protocol fees.
+    /// @dev Preserves gross `reclaimAmount` semantics for existing callers (such as routers and swap hooks that apply
+    /// protocol fees or check gross surplus separately). Call `previewCashOutSettlementFrom` for the exact protocol
+    /// fee (`feeAmount`) and net beneficiary delivery (`deliveredOutput`).
     /// @param holder The address cashing out tokens.
     /// @param projectId The ID of the project cashing out tokens.
     /// @param cashOutCount The number of project tokens to cash out.
@@ -1175,8 +1176,8 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
     /// @param beneficiary The address that would receive the reclaimed tokens.
     /// @param metadata Extra data to send to the data hook and cash out hooks.
     /// @return ruleset The project's current ruleset.
-    /// @return reclaimAmount The net amount of terminal tokens that would be delivered to `beneficiary` after any
-    /// applicable protocol fee.
+    /// @return reclaimAmount The gross amount of terminal tokens that would be reclaimed from the project's surplus
+    /// before protocol fees.
     /// @return cashOutTaxRate The cash out tax rate that would be applied.
     /// @return hookSpecifications Any cash out hook specifications from the data hook.
     function previewCashOutFrom(
@@ -1206,7 +1207,7 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
             beneficiary: beneficiary,
             metadata: metadata
         });
-        reclaimAmount = settlement.deliveredOutput;
+        reclaimAmount = settlement.reclaimAmount;
     }
 
     /// @notice Simulates a cash out without modifying state and returns the full settlement breakdown, separating
