@@ -126,6 +126,13 @@ interface IJBTokens {
     /// @param count The number of tokens to burn.
     function burnFrom(address holder, uint256 projectId, uint256 count) external;
 
+    /// @notice Burns explicit amounts of internal credits and ERC-20 tokens from a holder's balance.
+    /// @param holder The address to burn tokens from.
+    /// @param projectId The ID of the project to burn tokens for.
+    /// @param creditCount The number of internal credits to burn.
+    /// @param tokenCount The number of ERC-20 tokens to burn.
+    function burnFrom(address holder, uint256 projectId, uint256 creditCount, uint256 tokenCount) external;
+
     /// @notice Claims tokens from a holder's credits into a beneficiary's account.
     /// @param holder The address to claim credits from.
     /// @param projectId The ID of the project to claim tokens for.

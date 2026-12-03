@@ -293,6 +293,22 @@ interface IJBController is IERC165, IJBProjectUriRegistry, IJBDirectoryAccessCon
     /// @param memo A memo to pass along to the emitted event.
     function burnTokensOf(address holder, uint256 projectId, uint256 tokenCount, string calldata memo) external;
 
+    /// @notice Burns explicit amounts of a holder's internal credits and ERC-20 project tokens, removing them from
+    /// supply.
+    /// @param holder The address whose project credits and/or ERC-20 tokens are being burned.
+    /// @param projectId The ID of the project whose project tokens are being burned.
+    /// @param creditCount The number of internal project token credits to burn.
+    /// @param tokenCount The number of ERC-20 project tokens to burn.
+    /// @param memo A memo to pass along to the emitted event.
+    function burnTokensOf(
+        address holder,
+        uint256 projectId,
+        uint256 creditCount,
+        uint256 tokenCount,
+        string calldata memo
+    )
+        external;
+
     /// @notice Converts project token credits into the project's ERC-20 representation, sending them to a beneficiary.
     /// @param holder The address whose project token credits are being redeemed.
     /// @param projectId The ID of the project whose project tokens are being claimed.

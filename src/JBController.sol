@@ -336,6 +336,45 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
         TOKENS.burnFrom({holder: holder, projectId: projectId, count: tokenCount});
     }
 
+    /// @notice Burns explicit amounts of a holder's internal credits and ERC-20 project tokens, permanently removing
+    /// them from the project token supply without spilling between representations.
+    /// @dev Can only be called by the holder, an operator with `BURN_TOKENS` permission, or a project terminal.
+    /// @param holder The address whose project credits and/or ERC-20 tokens are being burned.
+    /// @param projectId The ID of the project whose tokens are being burned.
+    /// @param creditCount The number of internal project token credits to burn, as a fixed point number with 18
+    /// decimals.
+    /// @param tokenCount The number of ERC-20 project tokens to burn, as a fixed point number with 18 decimals.
+    /// @param memo A memo to pass along to the emitted event.
+    function burnTokensOf(
+        address holder,
+        uint256 projectId,
+        uint256 creditCount,
+        uint256 tokenCount,
+        string calldata memo
+    )
+        external
+        override
+    {
+        // Enforce permissions.
+        _requirePermissionAllowingOverrideFrom({
+            account: holder,
+            projectId: projectId,
+            permissionId: JBPermissionIds.BURN_TOKENS,
+            alsoGrantAccessIf: _isTerminalOf({projectId: projectId, terminal: _msgSender()})
+        });
+
+        // Compute the combined burn total and require at least one unit to burn.
+        uint256 totalCount = creditCount + tokenCount;
+        if (totalCount == 0) revert JBController_ZeroTokensToBurn({projectId: projectId, holder: holder});
+
+        emit BurnTokens({
+            holder: holder, projectId: projectId, tokenCount: totalCount, memo: memo, caller: _msgSender()
+        });
+
+        // Burn the explicit credit and ERC-20 amounts.
+        TOKENS.burnFrom({holder: holder, projectId: projectId, creditCount: creditCount, tokenCount: tokenCount});
+    }
+
     /// @notice Converts a holder's internal project token credits into the project's ERC-20 representation,
     /// transferring them to the beneficiary's wallet. Credits and the ERC-20 are equivalent project tokens; this just
     /// makes them transferable/tradeable.

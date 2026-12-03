@@ -109,31 +109,10 @@ contract JBTokens is JBControlled, IJBTokens {
         override
         onlyControllerOf(projectId)
     {
-        // Get a reference to the project's current token.
-        IJBToken token = tokenOf[projectId];
+        // The project must have a token contract attached even when burning zero tokens via this ERC-20-only path.
+        if (tokenOf[projectId] == IJBToken(address(0))) revert JBTokens_TokenNotFound({projectId: projectId});
 
-        // The project must have a token contract attached.
-        if (token == IJBToken(address(0))) revert JBTokens_TokenNotFound({projectId: projectId});
-
-        // Get a reference to the amount of the project's current token the holder has in their wallet.
-        uint256 tokenBalance = token.balanceOf(holder);
-
-        // There must be enough ERC-20 tokens to burn.
-        if (count > tokenBalance) {
-            revert JBTokens_InsufficientTokensToBurn({count: count, tokenBalance: tokenBalance});
-        }
-
-        emit Burn({
-            holder: holder,
-            projectId: projectId,
-            count: count,
-            creditBalance: creditBalanceOf[holder][projectId],
-            tokenBalance: tokenBalance,
-            caller: msg.sender
-        });
-
-        // Burn only the ERC-20 tokens.
-        token.burn({account: holder, amount: count});
+        _burnFrom({holder: holder, projectId: projectId, creditCount: 0, tokenCount: count});
     }
 
     /// @notice Destroy a holder's tokens for a project. Credits (internal balance) are burned first; if more tokens
@@ -157,40 +136,43 @@ contract JBTokens is JBControlled, IJBTokens {
             revert JBTokens_InsufficientTokensToBurn({count: count, tokenBalance: tokenBalance + creditBalance});
         }
 
-        // The amount of tokens to burn.
+        // Burn credits before ERC-20 tokens.
+        uint256 creditsToBurn = count < creditBalance ? count : creditBalance;
         uint256 tokensToBurn;
-
-        // Get a reference to how many tokens should be burned
-        if (tokenBalance != 0) {
-            // Burn credits before tokens.
-            unchecked {
-                tokensToBurn = creditBalance < count ? count - creditBalance : 0;
-            }
-        }
-
-        // The amount of credits to burn.
-        uint256 creditsToBurn;
+        // Guarded by `creditsToBurn <= count`.
         unchecked {
-            creditsToBurn = count - tokensToBurn;
+            tokensToBurn = count - creditsToBurn;
         }
 
-        // Subtract the burned credits from the credit balance and credit supply.
-        if (creditsToBurn > 0) {
-            creditBalanceOf[holder][projectId] = creditBalanceOf[holder][projectId] - creditsToBurn;
-            totalCreditSupplyOf[projectId] = totalCreditSupplyOf[projectId] - creditsToBurn;
-        }
-
-        emit Burn({
+        _executeBurn({
             holder: holder,
             projectId: projectId,
-            count: count,
+            token: token,
+            creditCount: creditsToBurn,
+            tokenCount: tokensToBurn,
             creditBalance: creditBalance,
-            tokenBalance: tokenBalance,
-            caller: msg.sender
+            tokenBalance: tokenBalance
         });
+    }
 
-        // Burn the tokens.
-        if (tokensToBurn > 0) token.burn({account: holder, amount: tokensToBurn});
+    /// @notice Destroy explicit amounts of a holder's internal credits and ERC-20 tokens for a project.
+    /// @dev Only a project's current controller can burn its tokens. Keeps credit and ERC-20 accounting separate when a
+    /// caller needs to avoid silently spilling from one balance into the other.
+    /// @param holder The address to burn tokens from.
+    /// @param projectId The ID of the project the burned tokens belong to.
+    /// @param creditCount The number of internal credits to burn.
+    /// @param tokenCount The number of ERC-20 tokens to burn.
+    function burnFrom(
+        address holder,
+        uint256 projectId,
+        uint256 creditCount,
+        uint256 tokenCount
+    )
+        external
+        override
+        onlyControllerOf(projectId)
+    {
+        _burnFrom({holder: holder, projectId: projectId, creditCount: creditCount, tokenCount: tokenCount});
     }
 
     /// @notice Convert internal credits into transferable ERC-20 tokens. The credits are subtracted from the holder's
@@ -489,5 +471,91 @@ contract JBTokens is JBControlled, IJBTokens {
         if (token != IJBToken(address(0))) {
             totalSupply += token.totalSupply();
         }
+    }
+
+    //*********************************************************************//
+    // ---------------------- internal transactions ---------------------- //
+    //*********************************************************************//
+
+    /// @notice Validates and burns explicit amounts of internal credits and ERC-20 tokens for a holder.
+    /// @param holder The address to burn tokens from.
+    /// @param projectId The ID of the project the burned tokens belong to.
+    /// @param creditCount The number of internal credits to burn.
+    /// @param tokenCount The number of ERC-20 tokens to burn.
+    function _burnFrom(address holder, uint256 projectId, uint256 creditCount, uint256 tokenCount) internal {
+        // Get a reference to the project's current token.
+        IJBToken token = tokenOf[projectId];
+
+        // Get a reference to the amount of credits the holder has.
+        uint256 creditBalance = creditBalanceOf[holder][projectId];
+
+        // There must be enough credits to burn.
+        if (creditCount > creditBalance) {
+            revert JBTokens_InsufficientCredits({count: creditCount, creditBalance: creditBalance});
+        }
+
+        // Burning ERC-20 tokens requires an attached token contract.
+        if (tokenCount != 0 && token == IJBToken(address(0))) {
+            revert JBTokens_TokenNotFound({projectId: projectId});
+        }
+
+        // Get a reference to the amount of the project's current token the holder has in their wallet.
+        uint256 tokenBalance = token == IJBToken(address(0)) ? 0 : token.balanceOf(holder);
+
+        // There must be enough ERC-20 tokens to burn.
+        if (tokenCount > tokenBalance) {
+            revert JBTokens_InsufficientTokensToBurn({count: tokenCount, tokenBalance: tokenBalance});
+        }
+
+        _executeBurn({
+            holder: holder,
+            projectId: projectId,
+            token: token,
+            creditCount: creditCount,
+            tokenCount: tokenCount,
+            creditBalance: creditBalance,
+            tokenBalance: tokenBalance
+        });
+    }
+
+    /// @notice Applies validated credit and ERC-20 burns and emits the `Burn` event.
+    /// @param holder The address to burn tokens from.
+    /// @param projectId The ID of the project the burned tokens belong to.
+    /// @param token The project's attached token contract, or the zero address.
+    /// @param creditCount The number of internal credits to burn.
+    /// @param tokenCount The number of ERC-20 tokens to burn.
+    /// @param creditBalance The holder's pre-burn credit balance.
+    /// @param tokenBalance The holder's pre-burn ERC-20 balance.
+    function _executeBurn(
+        address holder,
+        uint256 projectId,
+        IJBToken token,
+        uint256 creditCount,
+        uint256 tokenCount,
+        uint256 creditBalance,
+        uint256 tokenBalance
+    )
+        internal
+    {
+        // Subtract the burned credits from the credit balance and credit supply.
+        if (creditCount != 0) {
+            // Guarded by the caller's credit balance check.
+            unchecked {
+                creditBalanceOf[holder][projectId] = creditBalance - creditCount;
+            }
+            totalCreditSupplyOf[projectId] -= creditCount;
+        }
+
+        emit Burn({
+            holder: holder,
+            projectId: projectId,
+            count: creditCount + tokenCount,
+            creditBalance: creditBalance,
+            tokenBalance: tokenBalance,
+            caller: msg.sender
+        });
+
+        // Burn the ERC-20 tokens after updating credit state and emitting the event.
+        if (tokenCount != 0) token.burn({account: holder, amount: tokenCount});
     }
 }

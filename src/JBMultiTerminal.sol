@@ -16,7 +16,6 @@ import {IJBCashOutHook} from "./interfaces/IJBCashOutHook.sol";
 import {IJBCashOutTerminal} from "./interfaces/IJBCashOutTerminal.sol";
 import {IJBController} from "./interfaces/IJBController.sol";
 import {IJBDirectory} from "./interfaces/IJBDirectory.sol";
-import {IJBFailedFeeTerminal} from "./interfaces/IJBFailedFeeTerminal.sol";
 import {IJBFeelessAddresses} from "./interfaces/IJBFeelessAddresses.sol";
 import {IJBFeeTerminal} from "./interfaces/IJBFeeTerminal.sol";
 import {IJBMultiTerminal} from "./interfaces/IJBMultiTerminal.sol";
@@ -1206,8 +1205,7 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
         return interfaceId == type(IJBMultiTerminal).interfaceId || interfaceId == type(IJBPermissioned).interfaceId
             || interfaceId == type(IJBTerminal).interfaceId || interfaceId == type(IJBCashOutTerminal).interfaceId
             || interfaceId == type(IJBPayoutTerminal).interfaceId || interfaceId == type(IJBPermitTerminal).interfaceId
-            || interfaceId == type(IJBFeeTerminal).interfaceId || interfaceId == type(IJBFailedFeeTerminal).interfaceId
-            || interfaceId == type(IERC165).interfaceId;
+            || interfaceId == type(IJBFeeTerminal).interfaceId || interfaceId == type(IERC165).interfaceId;
     }
 
     //*********************************************************************//
