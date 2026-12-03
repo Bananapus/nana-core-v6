@@ -12,6 +12,7 @@ import {IAllowanceTransfer} from "@uniswap/permit2/src/interfaces/IAllowanceTran
 import {IPermit2} from "@uniswap/permit2/src/interfaces/IPermit2.sol";
 
 import {JBPermissioned} from "./abstract/JBPermissioned.sol";
+import {IJBCashOutHook} from "./interfaces/IJBCashOutHook.sol";
 import {IJBCashOutTerminal} from "./interfaces/IJBCashOutTerminal.sol";
 import {IJBController} from "./interfaces/IJBController.sol";
 import {IJBDirectory} from "./interfaces/IJBDirectory.sol";
@@ -19,6 +20,7 @@ import {IJBFailedFeeTerminal} from "./interfaces/IJBFailedFeeTerminal.sol";
 import {IJBFeelessAddresses} from "./interfaces/IJBFeelessAddresses.sol";
 import {IJBFeeTerminal} from "./interfaces/IJBFeeTerminal.sol";
 import {IJBMultiTerminal} from "./interfaces/IJBMultiTerminal.sol";
+import {IJBPayHook} from "./interfaces/IJBPayHook.sol";
 import {IJBPayoutTerminal} from "./interfaces/IJBPayoutTerminal.sol";
 import {IJBPermissioned} from "./interfaces/IJBPermissioned.sol";
 import {IJBPermissions} from "./interfaces/IJBPermissions.sol";
@@ -107,8 +109,29 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
     /// @notice Thrown when the terminal does not accept the given token.
     error JBMultiTerminal_TokenNotAccepted(address token);
 
+    /// @notice Thrown when an outbound ERC-20 transfer targets this terminal itself, which would leave funds stranded
+    /// after accounting decrements the project balance.
+    error JBMultiTerminal_TransferToSelf(address token);
+
     /// @notice Thrown when a value is less than the required minimum.
     error JBMultiTerminal_UnderMin(uint256 value, uint256 min);
+
+    /// @notice Thrown when an ERC-20 transfer or pull-based flow debits an unexpected amount from this terminal,
+    /// protecting shared terminal custody from over-debiting, pull-consumption spoofing, and unrecorded outflows.
+    error JBMultiTerminal_UnexpectedTransferDebit(address token, uint256 expected, uint256 actual);
+
+    //*********************************************************************//
+    // ------------------------------ structs ---------------------------- //
+    //*********************************************************************//
+
+    /// @custom:member balanceBefore The terminal's token balance immediately before the outbound operation.
+    /// @custom:member inboundBefore The transient cumulative accepted ERC-20 inflow before the outbound operation.
+    /// @custom:member outboundBefore The transient cumulative verified ERC-20 outflow before the outbound operation.
+    struct JBCustodySnapshot {
+        uint256 balanceBefore;
+        uint256 inboundBefore;
+        uint256 outboundBefore;
+    }
 
     //*********************************************************************//
     // ------------------------ internal constants ----------------------- //
@@ -116,6 +139,12 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
 
     /// @notice The number of seconds fees can be held for.
     uint256 internal constant _FEE_HOLDING_SECONDS = 2_419_200; // 28 days
+
+    /// @notice Domain separator for transient per-token accepted ERC-20 inflow accumulators.
+    bytes32 internal constant _TINBOUND_SLOT_SEED = keccak256("JBMultiTerminal.tInbound");
+
+    /// @notice Domain separator for transient per-token verified ERC-20 outflow accumulators.
+    bytes32 internal constant _TOUTBOUND_SLOT_SEED = keccak256("JBMultiTerminal.tOutbound");
 
     //*********************************************************************//
     // ---------------- public immutable stored properties --------------- //
@@ -405,6 +434,10 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
                 }
             }
 
+            // Snapshot terminal ERC-20 custody before approving and calling the split hook so an over-debiting token
+            // cannot drain more than the hook's consumed allowance.
+            JBCustodySnapshot memory custody = _snapshotCustody(token);
+
             // Delegate the partial-pull-aware hook invocation to the library so this branch stays compact.
             // The library builds the hook context internally and infers fee-eligibility from
             // `netPayoutAmount < amount` (`true` only when a fee was deducted above).
@@ -416,6 +449,8 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
                 netPayoutAmount: netPayoutAmount,
                 store: STORE
             });
+
+            _verifyCustodyDebit({token: token, custody: custody, authorizedAmount: netPayoutAmount, exact: true});
 
             // Otherwise, if a project is specified, make a payment to it.
         } else if (split.projectId != 0) {
@@ -617,8 +652,13 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
             revert JBMultiTerminal_TerminalMigrationToSelf({projectId: projectId, token: token});
         }
 
-        // The terminal being migrated to must accept the same token as this terminal.
-        if (to.accountingContextForTokenOf({projectId: projectId, token: token}).currency == 0) {
+        // The terminal being migrated to must accept the same token with matching decimals and a configured currency.
+        JBAccountingContext memory srcContext = _accountingContextOf({projectId: projectId, token: token});
+        JBAccountingContext memory destContext = to.accountingContextForTokenOf({projectId: projectId, token: token});
+        if (
+            destContext.currency == 0 || destContext.token != srcContext.token
+                || destContext.decimals != srcContext.decimals
+        ) {
             revert JBMultiTerminal_TerminalTokensIncompatible({projectId: projectId, token: token, terminal: to});
         }
 
@@ -1228,8 +1268,9 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
             }
         }
 
-        // Get a reference to the balance before receiving tokens.
+        // Get a reference to the balance and cumulative verified outbound custody before receiving tokens.
         uint256 balanceBefore = _balanceOf(token);
+        uint256 outboundBefore = _tCustodyOf({token: token, seed: _TOUTBOUND_SLOT_SEED});
 
         // Prevent callback-capable tokens from nesting another incoming ERC-20 transfer inside this balance-delta
         // measurement.
@@ -1239,8 +1280,29 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
         // Transfer tokens to this terminal from the msg sender.
         _transferFrom({from: _msgSender(), to: payable(address(this)), token: token, amount: amount});
 
-        // The amount should reflect the change in balance.
-        uint256 acceptedAmount = _balanceOf(token) - balanceBefore;
+        // Adjust the post-transfer balance for any legitimate nested outbound transfers of the same token so a
+        // reentrant payout or cash out during a token callback does not distort the accepted inflow.
+        uint256 outboundDelta = _tCustodyOf({token: token, seed: _TOUTBOUND_SLOT_SEED}) - outboundBefore;
+        uint256 adjustedAfter = _balanceOf(token) + outboundDelta;
+        if (adjustedAfter < balanceBefore) {
+            uint256 unexpectedDebit;
+            // Guarded by the comparison above.
+            unchecked {
+                unexpectedDebit = balanceBefore - adjustedAfter;
+            }
+            revert JBMultiTerminal_UnexpectedTransferDebit({token: token, expected: 0, actual: unexpectedDebit});
+        }
+
+        // The accepted amount reflects the net balance increase after accounting for verified nested outflows.
+        uint256 acceptedAmount;
+        // Guarded by the comparison above.
+        unchecked {
+            acceptedAmount = adjustedAfter - balanceBefore;
+        }
+
+        // Track accepted ERC-20 inflows in transient storage so an enclosing outbound custody check cannot be masked by
+        // a reentrant deposit.
+        if (acceptedAmount != 0) _addTCustody({token: token, seed: _TINBOUND_SLOT_SEED, amount: acceptedAmount});
 
         _acceptingToken = false;
 
@@ -1283,19 +1345,60 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
         _recordAddedBalanceFor({projectId: projectId, token: token, amount: amount + returnedFees});
     }
 
+    /// @notice Logic to be triggered after transferring tokens from this terminal.
+    /// @dev Verifies the receiver consumed its full temporary pull allowance and debited the exact authorized amount
+    /// from terminal custody.
+    /// @param to The address whose temporary pull allowance should have been consumed.
+    /// @param token The token whose temporary allowance and custody delta are checked.
+    /// @param custody The pre-call ERC-20 custody snapshot returned by `_beforeTransferTo`.
+    /// @param authorizedAmount The exact ERC-20 debit authorized for this call.
+    function _afterTransferTo(
+        address to,
+        address token,
+        JBCustodySnapshot memory custody,
+        uint256 authorizedAmount
+    )
+        internal
+    {
+        // Native-token transfers use `msg.value`, so there is no ERC-20 approval or balance delta to verify.
+        if (token == JBConstants.NATIVE_TOKEN) return;
+
+        // Revert if the callee returned without consuming the full forwarded ERC-20 amount.
+        uint256 allowance = IERC20(token).allowance({owner: address(this), spender: to});
+        if (allowance != 0) {
+            revert JBMultiTerminal_TemporaryAllowanceNotConsumed({token: token, spender: to, allowance: allowance});
+        }
+
+        // Verify the terminal was debited by the exact authorized pull amount.
+        _verifyCustodyDebit({token: token, custody: custody, authorizedAmount: authorizedAmount, exact: true});
+    }
+
     /// @notice Logic to be triggered before transferring tokens from this terminal.
     /// @param to The address the transfer is going to.
     /// @param token The token to transfer.
     /// @param amount The number of tokens to transfer, as a fixed point number with the same number of decimals
     /// as this terminal.
     /// @return payValue The value to attach to the transaction.
-    function _beforeTransferTo(address to, address token, uint256 amount) internal returns (uint256) {
+    /// @return custody The pre-call ERC-20 custody snapshot to verify after the external call returns.
+    function _beforeTransferTo(
+        address to,
+        address token,
+        uint256 amount
+    )
+        internal
+        returns (uint256 payValue, JBCustodySnapshot memory custody)
+    {
         // If the token is the native token, no allowance needed, and the full amount should be used as the payValue.
-        if (token == JBConstants.NATIVE_TOKEN) return amount;
+        if (token == JBConstants.NATIVE_TOKEN) return (amount, custody);
+
+        // Reject self-targeted pull approvals so an external call cannot debit accounting without moving custody.
+        if (to == address(this)) revert JBMultiTerminal_TransferToSelf(token);
+
+        // Snapshot custody before granting the temporary approval so any token debit across approval or pull is caught.
+        custody = _snapshotCustody(token);
 
         // Otherwise, set the allowance, and the payValue should be 0.
         IERC20(token).forceApprove({spender: to, value: amount});
-        return 0;
     }
 
     /// @notice Cap fee-free surplus at the project's remaining balance after an outflow.
@@ -1528,8 +1631,9 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
             });
         } else {
             // Trigger any inherited pre-transfer logic.
-            // Keep a reference to the amount that'll be paid as a `msg.value`.
-            uint256 payValue = _beforeTransferTo({to: address(terminal), token: token, amount: amount});
+            // Keep a reference to the amount that'll be paid as a `msg.value` and pre-call custody state.
+            (uint256 payValue, JBCustodySnapshot memory custody) =
+                _beforeTransferTo({to: address(terminal), token: token, amount: amount});
 
             // Send the fee.
             // If this terminal's token is ETH, send it in msg.value.
@@ -1543,8 +1647,8 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
                 metadata: metadata
             });
 
-            // Revoke the temporary pull allowance now that the recipient terminal call has finished.
-            _afterTransferTo({to: address(terminal), token: token});
+            // Verify full allowance consumption and custody conservation after the recipient terminal call finishes.
+            _afterTransferTo({to: address(terminal), token: token, custody: custody, authorizedAmount: amount});
         }
     }
 
@@ -1592,8 +1696,9 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
         internal
     {
         // Trigger any inherited pre-transfer logic.
-        // Keep a reference to the amount that'll be paid as a `msg.value`.
-        uint256 payValue = _beforeTransferTo({to: address(terminal), token: token, amount: amount});
+        // Keep a reference to the amount that'll be paid as a `msg.value` and pre-call custody state.
+        (uint256 payValue, JBCustodySnapshot memory custody) =
+            _beforeTransferTo({to: address(terminal), token: token, amount: amount});
 
         // Add to balance on the recipient terminal.
         // If this terminal's token is the native token, send it in `msg.value`.
@@ -1606,8 +1711,8 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
             metadata: metadata
         });
 
-        // Revoke the temporary pull allowance now that the recipient terminal call has finished.
-        _afterTransferTo({to: address(terminal), token: token});
+        // Verify full allowance consumption and custody conservation after the recipient terminal call finishes.
+        _afterTransferTo({to: address(terminal), token: token, custody: custody, authorizedAmount: amount});
     }
 
     /// @notice Fulfills a list of cash out hook specifications.
@@ -1685,17 +1790,8 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
             // Pass the correct metadata from the data hook's specification.
             context.hookMetadata = specification.metadata;
 
-            // Trigger any inherited pre-transfer logic.
-            // Keep a reference to the amount that'll be paid as a `msg.value`.
-            uint256 payValue = _beforeTransferTo({
-                to: address(specification.hook), token: beneficiaryReclaimAmount.token, amount: specification.amount
-            });
-
-            // Fulfill the specification.
-            specification.hook.afterCashOutRecordedWith{value: payValue}(context);
-
-            // Revoke the temporary pull allowance now that the hook call has finished.
-            _afterTransferTo({to: address(specification.hook), token: beneficiaryReclaimAmount.token});
+            // Fulfill the specification with pull-allowance and custody conservation checks.
+            _invokeCashOutHook({hook: specification.hook, context: context});
 
             emit HookAfterRecordCashOut({
                 hook: specification.hook,
@@ -1789,17 +1885,8 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
             // Pass the correct metadata from the data hook's specification.
             context.hookMetadata = specification.metadata;
 
-            // Trigger any inherited pre-transfer logic.
-            // Keep a reference to the amount that'll be paid as a `msg.value`.
-            uint256 payValue = _beforeTransferTo({
-                to: address(specification.hook), token: tokenAmount.token, amount: specificationAmount
-            });
-
-            // Fulfill the specification.
-            specification.hook.afterPayRecordedWith{value: payValue}(context);
-
-            // Revoke the temporary pull allowance now that the hook call has finished.
-            _afterTransferTo({to: address(specification.hook), token: tokenAmount.token});
+            // Fulfill the specification with pull-allowance and custody conservation checks.
+            _invokePayHook({hook: specification.hook, context: context});
 
             emit HookAfterRecordPay({
                 hook: specification.hook,
@@ -2198,7 +2285,16 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
             // If the token is the native token, transfer natively.
             if (token == JBConstants.NATIVE_TOKEN) return Address.sendValue({recipient: to, amount: amount});
 
-            return IERC20(token).safeTransfer({to: to, value: amount});
+            // Reject self-transfers so an outbound payout or cash out cannot debit accounting without moving custody.
+            if (to == address(this)) revert JBMultiTerminal_TransferToSelf(token);
+
+            // Snapshot terminal custody across the ERC-20 transfer so a token cannot debit more than requested from
+            // shared terminal custody, even if a callback reenters with a deposit.
+            JBCustodySnapshot memory custody = _snapshotCustody(token);
+            IERC20(token).safeTransfer({to: to, value: amount});
+            _verifyCustodyDebit({token: token, custody: custody, authorizedAmount: amount, exact: false});
+
+            return;
         }
 
         // If there's sufficient approval, transfer normally.
@@ -2291,19 +2387,6 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
     //*********************************************************************//
     // -------------------------- internal views ------------------------- //
     //*********************************************************************//
-
-    /// @notice Logic to be triggered after transferring tokens from this terminal.
-    /// @dev Clears any allowance granted by `_beforeTransferTo` so receivers cannot retain pull access after the call.
-    /// @param to The address whose temporary pull allowance should be cleared.
-    /// @param token The token whose temporary allowance should be cleared.
-    function _afterTransferTo(address to, address token) internal view {
-        // Native-token transfers use `msg.value`, so there is no ERC-20 approval to clear.
-        if (token == JBConstants.NATIVE_TOKEN) return;
-
-        // Revert if the callee returned without consuming the full forwarded ERC-20 amount.
-        uint256 allowance = IERC20(token).allowance({owner: address(this), spender: to});
-        if (allowance != 0) revert JBMultiTerminal_TemporaryAllowanceNotConsumed(token, to, allowance);
-    }
 
     /// @notice Returns a project's accounting context for a token, reverting if it is not accepted.
     /// @param projectId The ID of the project to get the accounting context for.
@@ -2416,6 +2499,25 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
     // -------------------------- private helpers ------------------------ //
     //*********************************************************************//
 
+    /// @notice Increments a transient per-token ERC-20 custody accumulator.
+    /// @param token The ERC-20 token address.
+    /// @param seed The domain separator identifying the inbound or outbound accumulator.
+    /// @param amount The amount to add to the accumulator.
+    function _addTCustody(address token, bytes32 seed, uint256 amount) private {
+        bytes32 slot;
+        uint256 current;
+        assembly {
+            mstore(0x00, token)
+            mstore(0x20, seed)
+            slot := keccak256(0x00, 0x40)
+            current := tload(slot)
+        }
+        uint256 updated = current + amount;
+        assembly {
+            tstore(slot, updated)
+        }
+    }
+
     /// @notice Revert if a value doesn't fit within a maximum, so a later narrowing cast can't silently truncate it.
     /// @param value The value to bound.
     /// @param max The largest value that fits the target width.
@@ -2458,5 +2560,118 @@ contract JBMultiTerminal is JBPermissioned, ERC2771Context, IJBMultiTerminal {
             reason: reason,
             caller: caller
         });
+    }
+
+    /// @notice Invokes a cash out hook with temporary pull-allowance setup and ERC-20 custody verification.
+    /// @dev Isolated in its own stack frame to keep `_fulfillCashOutHookSpecificationsFor` within the non-IR stack
+    /// limit.
+    /// @param hook The cash out hook to call.
+    /// @param context The cash out context carrying the forwarded token and net amount.
+    function _invokeCashOutHook(IJBCashOutHook hook, JBAfterCashOutRecordedContext memory context) private {
+        // Keep a reference to the amount that'll be paid as a `msg.value` and pre-call custody state.
+        (uint256 payValue, JBCustodySnapshot memory custody) = _beforeTransferTo({
+            to: address(hook), token: context.forwardedAmount.token, amount: context.forwardedAmount.value
+        });
+
+        // Fulfill the specification.
+        hook.afterCashOutRecordedWith{value: payValue}(context);
+
+        // Verify full allowance consumption and custody conservation after the hook call finishes.
+        _afterTransferTo({
+            to: address(hook),
+            token: context.forwardedAmount.token,
+            custody: custody,
+            authorizedAmount: context.forwardedAmount.value
+        });
+    }
+
+    /// @notice Invokes a pay hook with temporary pull-allowance setup and ERC-20 custody verification.
+    /// @dev Isolated in its own stack frame to keep `_fulfillPayHookSpecificationsFor` within the non-IR stack limit.
+    /// @param hook The pay hook to call.
+    /// @param context The pay context carrying the forwarded token and net amount.
+    function _invokePayHook(IJBPayHook hook, JBAfterPayRecordedContext memory context) private {
+        // Keep a reference to the amount that'll be paid as a `msg.value` and pre-call custody state.
+        (uint256 payValue, JBCustodySnapshot memory custody) = _beforeTransferTo({
+            to: address(hook), token: context.forwardedAmount.token, amount: context.forwardedAmount.value
+        });
+
+        // Fulfill the specification.
+        hook.afterPayRecordedWith{value: payValue}(context);
+
+        // Verify full allowance consumption and custody conservation after the hook call finishes.
+        _afterTransferTo({
+            to: address(hook),
+            token: context.forwardedAmount.token,
+            custody: custody,
+            authorizedAmount: context.forwardedAmount.value
+        });
+    }
+
+    /// @notice Captures this terminal's ERC-20 balance and transient custody accumulators before an outbound flow.
+    /// @param token The token being transferred out.
+    /// @return custody The pre-call custody snapshot (zeroed for the native token).
+    function _snapshotCustody(address token) private view returns (JBCustodySnapshot memory custody) {
+        if (token == JBConstants.NATIVE_TOKEN) return custody;
+
+        custody = JBCustodySnapshot({
+            balanceBefore: _balanceOf(token),
+            inboundBefore: _tCustodyOf({token: token, seed: _TINBOUND_SLOT_SEED}),
+            outboundBefore: _tCustodyOf({token: token, seed: _TOUTBOUND_SLOT_SEED})
+        });
+    }
+
+    /// @notice Reads a transient per-token ERC-20 custody accumulator.
+    /// @param token The ERC-20 token address.
+    /// @param seed The domain separator identifying the inbound or outbound accumulator.
+    /// @return amount The cumulative transient amount recorded in this transaction.
+    function _tCustodyOf(address token, bytes32 seed) private view returns (uint256 amount) {
+        assembly {
+            mstore(0x00, token)
+            mstore(0x20, seed)
+            amount := tload(keccak256(0x00, 0x40))
+        }
+    }
+
+    /// @notice Verifies that an outbound ERC-20 operation debited terminal custody within bounds (or by the exact
+    /// authorized amount for pull-based paths), accounting for legitimate nested deposits or outbound transfers during
+    /// callbacks.
+    /// @param token The token being transferred out.
+    /// @param custody The snapshot captured before the outbound operation.
+    /// @param authorizedAmount The debit authorized for this operation (exact requirement when `exact` is true, upper
+    /// bound otherwise).
+    /// @param exact Whether the observed custody debit must equal `authorizedAmount` exactly (required for pull-based
+    /// allowance paths so self-transfers or no-op pulls cannot spoof consumption).
+    function _verifyCustodyDebit(
+        address token,
+        JBCustodySnapshot memory custody,
+        uint256 authorizedAmount,
+        bool exact
+    )
+        private
+    {
+        // Native ETH transfers cannot over-debit beyond `msg.value` or `Address.sendValue`.
+        if (token == JBConstants.NATIVE_TOKEN) return;
+
+        uint256 balanceAfter = _balanceOf(token);
+        uint256 netInbound = _tCustodyOf({token: token, seed: _TINBOUND_SLOT_SEED}) - custody.inboundBefore;
+        uint256 netNestedOutbound = _tCustodyOf({token: token, seed: _TOUTBOUND_SLOT_SEED}) - custody.outboundBefore;
+        uint256 expectedFloor = custody.balanceBefore + netInbound;
+        uint256 balancePlusNestedOutbound = balanceAfter + netNestedOutbound;
+
+        uint256 actualDebit;
+        if (balancePlusNestedOutbound < expectedFloor) {
+            // Guarded by the comparison above.
+            unchecked {
+                actualDebit = expectedFloor - balancePlusNestedOutbound;
+            }
+        }
+
+        if (actualDebit > authorizedAmount || (exact && actualDebit != authorizedAmount)) {
+            revert JBMultiTerminal_UnexpectedTransferDebit({
+                token: token, expected: authorizedAmount, actual: actualDebit
+            });
+        }
+
+        if (actualDebit != 0) _addTCustody({token: token, seed: _TOUTBOUND_SLOT_SEED, amount: actualDebit});
     }
 }
