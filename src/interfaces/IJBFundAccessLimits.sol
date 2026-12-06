@@ -53,9 +53,9 @@ interface IJBFundAccessLimits {
         returns (JBCurrencyAmount[] memory payoutLimits);
 
     /// @notice Returns the surplus allowance for a project, ruleset, terminal, token, and currency.
-    /// @dev Falls back to `terminal == address(0)` when no terminal-specific surplus allowances are configured for
-    /// `(terminal, token)`, so projects that migrate terminals across pre-queued rulesets keep their surplus
-    /// allowance.
+    /// @dev Falls back to the per-terminal wildcard template at `terminal == address(0)` when no positive
+    /// (`amount > 0`) terminal-specific surplus allowances are stored for `(terminal, token)`. Usage in
+    /// `JBTerminalStore` remains tracked independently per concrete terminal.
     /// @param projectId The ID of the project to get the surplus allowance of.
     /// @param rulesetId The ID of the ruleset the allowance applies within.
     /// @param terminal The terminal the allowance applies to.
@@ -74,9 +74,9 @@ interface IJBFundAccessLimits {
         returns (uint256 surplusAllowance);
 
     /// @notice Returns all surplus allowances for a project, ruleset, terminal, and token.
-    /// @dev Falls back to `terminal == address(0)` when no terminal-specific surplus allowances are configured for
-    /// `(terminal, token)`, so projects that migrate terminals across pre-queued rulesets keep their surplus
-    /// allowances.
+    /// @dev Falls back to the per-terminal wildcard template at `terminal == address(0)` when no positive
+    /// (`amount > 0`) terminal-specific surplus allowances are stored for `(terminal, token)`. Usage in
+    /// `JBTerminalStore` remains tracked independently per concrete terminal.
     /// @param projectId The ID of the project to get the surplus allowances of.
     /// @param rulesetId The ID of the ruleset the allowances apply within.
     /// @param terminal The terminal the allowances apply to.
@@ -93,8 +93,9 @@ interface IJBFundAccessLimits {
         returns (JBCurrencyAmount[] memory surplusAllowances);
 
     /// @notice Sets the fund access limits for a project's ruleset.
-    /// @dev Surplus allowances configured with `terminal == address(0)` act as a wildcard fallback for any terminal
-    /// without terminal-specific surplus allowances for the same token. Payout limits do not use the wildcard fallback.
+    /// @dev Surplus allowances configured with `terminal == address(0)` act as a per-terminal wildcard template for any
+    /// terminal without stored positive (`amount > 0`) terminal-specific surplus allowances for the same token (usage
+    /// remains tracked independently per terminal). Payout limits do not use the wildcard fallback.
     /// @param projectId The ID of the project to set the fund access limits of.
     /// @param rulesetId The ID of the ruleset the limits apply within.
     /// @param fundAccessLimitGroups An array of payout limits and surplus allowances for each terminal.
