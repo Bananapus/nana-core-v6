@@ -30,6 +30,7 @@ import {IJBSplits} from "./interfaces/IJBSplits.sol";
 import {IJBTerminal} from "./interfaces/IJBTerminal.sol";
 import {IJBToken} from "./interfaces/IJBToken.sol";
 import {IJBTokens} from "./interfaces/IJBTokens.sol";
+import {IJBTokenSupplyReader} from "./interfaces/IJBTokenSupplyReader.sol";
 import {JBConstants} from "./libraries/JBConstants.sol";
 import {JBPayerTrackerLib} from "./libraries/JBPayerTrackerLib.sol";
 import {JBRulesetMetadataResolver} from "./libraries/JBRulesetMetadataResolver.sol";
@@ -986,8 +987,9 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
     function supportsInterface(bytes4 interfaceId) public pure override returns (bool) {
         return interfaceId == type(IJBController).interfaceId || interfaceId == type(IJBProjectUriRegistry).interfaceId
             || interfaceId == type(IJBDirectoryAccessControl).interfaceId
-            || interfaceId == type(IJBMigratable).interfaceId || interfaceId == type(IJBPermissioned).interfaceId
-            || interfaceId == type(IJBPayerTracker).interfaceId || interfaceId == type(IERC165).interfaceId;
+            || interfaceId == type(IJBTokenSupplyReader).interfaceId || interfaceId == type(IJBMigratable).interfaceId
+            || interfaceId == type(IJBPermissioned).interfaceId || interfaceId == type(IJBPayerTracker).interfaceId
+            || interfaceId == type(IERC165).interfaceId;
     }
 
     //*********************************************************************//
