@@ -12,6 +12,7 @@ import {mulDiv} from "@prb/math/src/Common.sol";
 import {JBPermissioned} from "./abstract/JBPermissioned.sol";
 import {JBApprovalStatus} from "./enums/JBApprovalStatus.sol";
 import {IJBController} from "./interfaces/IJBController.sol";
+import {IJBCurrentRulesetReader} from "./interfaces/IJBCurrentRulesetReader.sol";
 import {IJBDirectory} from "./interfaces/IJBDirectory.sol";
 import {IJBDirectoryAccessControl} from "./interfaces/IJBDirectoryAccessControl.sol";
 import {IJBFundAccessLimits} from "./interfaces/IJBFundAccessLimits.sol";
@@ -987,6 +988,7 @@ contract JBController is JBPermissioned, ERC2771Context, IJBController, IJBMigra
     function supportsInterface(bytes4 interfaceId) public pure override returns (bool) {
         return interfaceId == type(IJBController).interfaceId || interfaceId == type(IJBProjectUriRegistry).interfaceId
             || interfaceId == type(IJBDirectoryAccessControl).interfaceId
+            || interfaceId == type(IJBCurrentRulesetReader).interfaceId
             || interfaceId == type(IJBTokenSupplyReader).interfaceId || interfaceId == type(IJBMigratable).interfaceId
             || interfaceId == type(IJBPermissioned).interfaceId || interfaceId == type(IJBPayerTracker).interfaceId
             || interfaceId == type(IERC165).interfaceId;
