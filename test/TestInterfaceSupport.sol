@@ -8,6 +8,7 @@ import {JBMultiTerminal} from "../src/JBMultiTerminal.sol";
 import {JBProjects} from "../src/JBProjects.sol";
 import {IJBCashOutTerminal} from "../src/interfaces/IJBCashOutTerminal.sol";
 import {IJBController} from "../src/interfaces/IJBController.sol";
+import {IJBCurrentRulesetReader} from "../src/interfaces/IJBCurrentRulesetReader.sol";
 import {IJBFeeTerminal} from "../src/interfaces/IJBFeeTerminal.sol";
 import {IJBMigratable} from "../src/interfaces/IJBMigratable.sol";
 import {IJBMultiTerminal} from "../src/interfaces/IJBMultiTerminal.sol";
@@ -17,6 +18,7 @@ import {IJBPermitTerminal} from "../src/interfaces/IJBPermitTerminal.sol";
 import {IJBProjects} from "../src/interfaces/IJBProjects.sol";
 import {IJBRulesetApprovalHook} from "../src/interfaces/IJBRulesetApprovalHook.sol";
 import {IJBTerminal} from "../src/interfaces/IJBTerminal.sol";
+import {IJBTokenSupplyReader} from "../src/interfaces/IJBTokenSupplyReader.sol";
 import {IERC721} from "@openzeppelin/contracts/token/ERC721/IERC721.sol";
 import {IERC721Metadata} from "@openzeppelin/contracts/token/ERC721/extensions/IERC721Metadata.sol";
 import {IERC165} from "@openzeppelin/contracts/utils/introspection/ERC165.sol";
@@ -34,6 +36,8 @@ contract TestEIP165_Local is TestBaseWorkflow {
         assertTrue(_controller.supportsInterface(type(IJBMigratable).interfaceId));
         assertTrue(_controller.supportsInterface(type(IJBPermissioned).interfaceId));
         assertTrue(_controller.supportsInterface(type(IJBController).interfaceId));
+        assertTrue(_controller.supportsInterface(type(IJBTokenSupplyReader).interfaceId));
+        assertTrue(_controller.supportsInterface(type(IJBCurrentRulesetReader).interfaceId));
 
         // Make sure it doesn't always return true.
         assertTrue(!_controller.supportsInterface(_notSupportedInterface));

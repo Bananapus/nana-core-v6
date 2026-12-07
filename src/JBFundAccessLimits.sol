@@ -56,9 +56,11 @@ contract JBFundAccessLimits is JBControlled, IJBFundAccessLimits {
     /// access from its surplus during the ruleset.
     /// @dev bits 224-255: The currency that the surplus allowance is denominated in. If this currency is different from
     /// the terminal's `token`, the surplus allowance will vary depending on their exchange rate.
+    /// @dev Entries stored under `terminal == address(0)` act as a wildcard fallback when a queried `(terminal, token)`
+    /// pair has no terminal-specific surplus allowances configured.
     /// @custom:param projectId The project's ID.
     /// @custom:param rulesetId The ruleset's ID.
-    /// @custom:param terminal The terminal to get the surplus allowances of.
+    /// @custom:param terminal The terminal to get the surplus allowances of, or `address(0)` for the wildcard fallback.
     /// @custom:param token The token to get the surplus allowances of.
     mapping(
         uint256 projectId
@@ -82,6 +84,10 @@ contract JBFundAccessLimits is JBControlled, IJBFundAccessLimits {
     /// surplus. Payout usage resets by ruleset cycle number; surplus-allowance usage resets by ruleset ID.
     /// @dev Only a project's controller can set fund access limits (called during `queueRulesetsOf`).
     /// @dev Limits within each group must be sorted by currency in strictly increasing order to prevent duplicates.
+    /// @dev Surplus allowances configured with `terminal == address(0)` act as a per-terminal wildcard template for any
+    /// terminal that has no stored positive (`amount > 0`) terminal-specific surplus allowances for that token. Because
+    /// `JBTerminalStore.usedSurplusAllowanceOf` is keyed per terminal, finite wildcard allowances apply independently
+    /// per terminal rather than as a shared cross-terminal cap. Payout limits do not use the wildcard fallback.
     /// @param projectId The ID of the project to set fund access limits for.
     /// @param rulesetId The ID of the ruleset that the limits will apply within.
     /// @param fundAccessLimitGroups An array containing payout limits and surplus allowances for each payment terminal.
@@ -289,6 +295,11 @@ contract JBFundAccessLimits is JBControlled, IJBFundAccessLimits {
     /// @notice Look up how much a project's owner can withdraw from the surplus (via `useAllowanceOf`) from a specific
     /// terminal and token, denominated in a specific currency. Returns 0 if no allowance is configured.
     /// @dev The fixed point return amount uses the same number of decimals as the token's accounting context.
+    /// @dev If no positive (`amount > 0`) terminal-specific surplus allowances are stored for `(terminal, token)` and
+    /// `terminal != address(0)`, falls back to the per-terminal wildcard template configured for `(address(0), token)`
+    /// so projects that migrate terminals across pre-queued rulesets keep their surplus allowance. Any stored positive
+    /// terminal-specific entry overrides the entire wildcard list for that `(terminal, token)` pair; zero-only entries
+    /// are not stored and do not suppress fallback. Usage in `JBTerminalStore` remains tracked per concrete terminal.
     /// @param projectId The project's ID.
     /// @param rulesetId The ruleset's ID.
     /// @param terminal The terminal the surplus allowance applies to.
@@ -312,6 +323,13 @@ contract JBFundAccessLimits is JBControlled, IJBFundAccessLimits {
         uint256[] memory packedSurplusAllowancesData =
             _packedSurplusAllowancesDataOf[projectId][rulesetId][terminal][token];
 
+        // Fall back to the wildcard terminal (`address(0)`) when no terminal-specific allowances are set for this
+        // `(terminal, token)` pair, so migrated terminals inherit wildcard surplus allowances while explicit terminal
+        // configurations override them.
+        if (packedSurplusAllowancesData.length == 0 && terminal != address(0)) {
+            packedSurplusAllowancesData = _packedSurplusAllowancesDataOf[projectId][rulesetId][address(0)][token];
+        }
+
         // Get a reference to the number of surplus allowances.
         uint256 numberOfData = packedSurplusAllowancesData.length;
 
@@ -334,6 +352,11 @@ contract JBFundAccessLimits is JBControlled, IJBFundAccessLimits {
     /// @notice Get all surplus allowances for a project's terminal and token during a ruleset. Like payout limits, a
     /// project can have multiple surplus allowances in different currencies, each enforced independently.
     /// @dev The fixed point `amount`s returned use the same number of decimals as the token's accounting context.
+    /// @dev If no positive (`amount > 0`) terminal-specific surplus allowances are stored for `(terminal, token)` and
+    /// `terminal != address(0)`, falls back to the per-terminal wildcard template configured for `(address(0), token)`
+    /// so projects that migrate terminals across pre-queued rulesets keep their surplus allowances. Any stored positive
+    /// terminal-specific entry overrides the entire wildcard list for that `(terminal, token)` pair; zero-only entries
+    /// are not stored and do not suppress fallback. Usage in `JBTerminalStore` remains tracked per concrete terminal.
     /// @param projectId The project's ID.
     /// @param rulesetId The ruleset's ID.
     /// @param terminal The terminal the surplus allowances apply to.
@@ -353,6 +376,12 @@ contract JBFundAccessLimits is JBControlled, IJBFundAccessLimits {
         // Get a reference to the packed surplus allowances.
         uint256[] memory packedSurplusAllowancesData =
             _packedSurplusAllowancesDataOf[projectId][rulesetId][terminal][token];
+
+        // Fall back to the wildcard terminal (`address(0)`) when no terminal-specific allowances are set for this
+        // `(terminal, token)` pair, matching `surplusAllowanceOf`.
+        if (packedSurplusAllowancesData.length == 0 && terminal != address(0)) {
+            packedSurplusAllowancesData = _packedSurplusAllowancesDataOf[projectId][rulesetId][address(0)][token];
+        }
 
         // Get a reference to the number of surplus allowances.
         uint256 numberOfData = packedSurplusAllowancesData.length;
