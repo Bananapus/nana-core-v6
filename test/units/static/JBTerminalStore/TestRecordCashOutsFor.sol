@@ -466,7 +466,6 @@ contract TestRecordCashOutsFor_Local is JBTerminalStoreSetup {
             abi.encodeCall(IJBController.totalTokenSupplyWithReservedTokensOf, (_projectId)),
             abi.encode(_totalTokens)
         );
-        _mockLocalPayoutLimits(new JBCurrencyAmount[](0));
 
         uint256 _cashOutCount = 4e18; // greater than caller balance
 

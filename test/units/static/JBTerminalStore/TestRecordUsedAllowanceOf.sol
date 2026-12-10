@@ -535,26 +535,6 @@ contract TestRecordUsedAllowanceOf_Local is JBTerminalStoreSetup {
         bytes memory _currentOfReturn = abi.encode(_returnedRuleset);
         mockExpect(address(rulesets), _currentOfCall, _currentOfReturn);
 
-        // mock call to JBDirectory controllerOf
-        bytes memory _directoryCall = abi.encodeCall(IJBDirectory.controllerOf, (_projectId));
-        bytes memory _returned = abi.encode(_controller);
-        mockExpect(address(directory), _directoryCall, _returned);
-
-        // mock call to get JBFundAccessLimits address
-        mockExpect(
-            address(_controller), abi.encodeCall(IJBController.FUND_ACCESS_LIMITS, ()), abi.encode(_accessLimits)
-        );
-
-        JBCurrencyAmount[] memory _limits = new JBCurrencyAmount[](1);
-        _limits[0] = JBCurrencyAmount({amount: 0, currency: _currency});
-
-        // mock JBFundAccessLimits call to payoutLimitsOf
-        bytes memory _payoutLimitsCall = abi.encodeCall(
-            IJBFundAccessLimits.payoutLimitsOf, (_projectId, block.timestamp, address(this), address(_token))
-        );
-        bytes memory _payoutLimitsReturn = abi.encode(_limits);
-        mockExpect(address(_accessLimits), _payoutLimitsCall, _payoutLimitsReturn);
-
         // setup calldata
         JBAccountingContext memory _context =
             JBAccountingContext({token: address(_token), decimals: 18, currency: _currency});
@@ -612,29 +592,6 @@ contract TestRecordUsedAllowanceOf_Local is JBTerminalStoreSetup {
         bytes memory _currentOfCall = abi.encodeCall(IJBRulesets.currentOf, (_projectId));
         bytes memory _currentOfReturn = abi.encode(_returnedRuleset);
         mockExpect(address(rulesets), _currentOfCall, _currentOfReturn);
-
-        // mock call to JBDirectory controllerOf
-        bytes memory _directoryCall = abi.encodeCall(IJBDirectory.controllerOf, (_projectId));
-        bytes memory _returned = abi.encode(_controller);
-        mockExpect(address(directory), _directoryCall, _returned);
-
-        // mock call to get JBFundAccessLimits address
-        mockExpect(
-            address(_controller), abi.encodeCall(IJBController.FUND_ACCESS_LIMITS, ()), abi.encode(_accessLimits)
-        );
-
-        // Return data for next mock
-        JBCurrencyAmount[] memory _payoutLimits = new JBCurrencyAmount[](1);
-        _payoutLimits[0] = JBCurrencyAmount({amount: 0, currency: _currency});
-
-        // mock call to JBFundAccessLimits payoutLimitsOf
-        mockExpect(
-            address(_accessLimits),
-            abi.encodeCall(
-                IJBFundAccessLimits.payoutLimitsOf, (_projectId, block.timestamp, address(this), address(_token))
-            ),
-            abi.encode(_payoutLimits)
-        );
 
         // setup calldata
         JBAccountingContext memory _context =

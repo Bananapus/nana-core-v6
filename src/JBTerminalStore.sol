@@ -1338,6 +1338,32 @@ contract JBTerminalStore is IJBTerminalStore {
         // Keep a reference to the balance.
         surplus = balanceOf[terminal][projectId][accountingContext.token];
 
+        if (surplus == 0) return 0;
+
+        // Get a reference to the payout limit during the ruleset for the token.
+        JBCurrencyAmount[] memory payoutLimits = IJBController(address(DIRECTORY.controllerOf(projectId)))
+            .FUND_ACCESS_LIMITS()
+            .payoutLimitsOf({
+            projectId: projectId, rulesetId: ruleset.id, terminal: address(terminal), token: accountingContext.token
+        });
+
+        // Keep a reference to the number of payout limits being iterated on.
+        uint256 numberOfPayoutLimits = payoutLimits.length;
+
+        // Compare each remaining limit in its original units before looking up prices or scaling amounts.
+        for (uint256 i; i < numberOfPayoutLimits; ++i) {
+            JBCurrencyAmount memory payoutLimit = payoutLimits[i];
+            uint256 used = usedPayoutLimitOf[
+                terminal
+            ][projectId][accountingContext.token][ruleset.cycleNumber][payoutLimit.currency];
+            // A lower limit can take effect after some of the previous limit was already used.
+            uint256 remaining = payoutLimit.amount > used ? payoutLimit.amount - used : 0;
+            if (payoutLimit.currency == accountingContext.currency && remaining >= surplus) return 0;
+            // Remaining is bounded by the original uint224 amount.
+            // forge-lint: disable-next-line(unsafe-typecast)
+            payoutLimits[i].amount = uint224(remaining);
+        }
+
         // If needed, adjust the decimals of the fixed point number to have the correct decimals.
         surplus = accountingContext.decimals == targetDecimals
             ? surplus
@@ -1360,33 +1386,9 @@ contract JBTerminalStore is IJBTerminalStore {
                 })
             });
 
-        // Get a reference to the payout limit during the ruleset for the token.
-        JBCurrencyAmount[] memory payoutLimits = IJBController(address(DIRECTORY.controllerOf(projectId)))
-            .FUND_ACCESS_LIMITS()
-            .payoutLimitsOf({
-            projectId: projectId, rulesetId: ruleset.id, terminal: address(terminal), token: accountingContext.token
-        });
-
-        // Keep a reference to the number of payout limits being iterated on.
-        uint256 numberOfPayoutLimits = payoutLimits.length;
-
         // Loop through each payout limit to determine the cumulative normalized payout limit remaining.
         for (uint256 i; i < numberOfPayoutLimits;) {
             JBCurrencyAmount memory payoutLimit = payoutLimits[i];
-
-            // Set the payout limit value to the amount still available to pay out during the ruleset.
-            {
-                // Saturating subtraction: if a new ruleset activates with a lower payout limit than
-                // what was already used under the previous limit, `used` can exceed `amount`. Clamping
-                // to zero prevents an underflow revert that would DoS cash outs and surplus views.
-                uint256 used = usedPayoutLimitOf[
-                    terminal
-                ][projectId][accountingContext.token][ruleset.cycleNumber][payoutLimit.currency];
-                uint256 remaining = payoutLimit.amount > used ? payoutLimit.amount - used : 0;
-                if (remaining > type(uint224).max) revert JBTerminalStore_Uint224Overflow(remaining);
-                // forge-lint: disable-next-line(unsafe-typecast)
-                payoutLimit.amount = uint224(remaining);
-            }
 
             // Adjust the decimals of the fixed point number if needed to have the correct decimals.
             if (accountingContext.decimals != targetDecimals) {
