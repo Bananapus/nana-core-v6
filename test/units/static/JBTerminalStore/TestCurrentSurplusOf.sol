@@ -69,6 +69,75 @@ contract TestCurrentSurplusOf_Local is JBTerminalStoreSetup {
         _;
     }
 
+    function test_EmptyTokenContributesZeroWithoutReadingLimitsOrPrices() external {
+        _registerContext(JBAccountingContext({token: address(_token), decimals: 6, currency: _currency}));
+        assertEq(_currentSurplusOf(18, _nativeCurrency), 0);
+    }
+
+    function test_UnlimitedLimitOnlyReservesItsOwnToken() external {
+        _registerContext(JBAccountingContext({token: address(_token), decimals: 6, currency: _currency}));
+        _registerContext(JBAccountingContext({token: _nativeAddress, decimals: 18, currency: _nativeCurrency}));
+        vm.startPrank(address(_terminal));
+        _store.recordAddedBalanceFor(_projectId, address(_token), 10e6);
+        _store.recordAddedBalanceFor(_projectId, _nativeAddress, 2 ether);
+        vm.stopPrank();
+
+        mockExpect(address(directory), abi.encodeCall(IJBDirectory.controllerOf, (_projectId)), abi.encode(_controller));
+        mockExpect(
+            address(_controller), abi.encodeCall(IJBController.FUND_ACCESS_LIMITS, ()), abi.encode(_accessLimits)
+        );
+
+        JBCurrencyAmount[] memory limits = new JBCurrencyAmount[](2);
+        limits[0] = JBCurrencyAmount({amount: 1e6, currency: _nativeCurrency});
+        limits[1] = JBCurrencyAmount({amount: type(uint224).max, currency: _currency});
+        mockExpect(
+            address(_accessLimits),
+            abi.encodeCall(IJBFundAccessLimits.payoutLimitsOf, (_projectId, 0, address(_terminal), address(_token))),
+            abi.encode(limits)
+        );
+        JBCurrencyAmount[] memory nativeLimits = new JBCurrencyAmount[](1);
+        nativeLimits[0] = JBCurrencyAmount({amount: 1 ether, currency: _nativeCurrency});
+        mockExpect(
+            address(_accessLimits),
+            abi.encodeCall(IJBFundAccessLimits.payoutLimitsOf, (_projectId, 0, address(_terminal), _nativeAddress)),
+            abi.encode(nativeLimits)
+        );
+
+        assertEq(_currentSurplusOf(18, _nativeCurrency), 1 ether);
+    }
+
+    function test_SameCurrencyLimitOnlyReservesTheUnusedAmount() external {
+        _registerContext(JBAccountingContext({token: _nativeAddress, decimals: 18, currency: _nativeCurrency}));
+
+        vm.mockCall(
+            address(directory), abi.encodeCall(IJBDirectory.controllerOf, (_projectId)), abi.encode(_controller)
+        );
+        vm.mockCall(
+            address(_controller), abi.encodeCall(IJBController.FUND_ACCESS_LIMITS, ()), abi.encode(_accessLimits)
+        );
+        JBCurrencyAmount[] memory limits = new JBCurrencyAmount[](1);
+        limits[0] = JBCurrencyAmount({amount: 10 ether, currency: _nativeCurrency});
+        vm.mockCall(
+            address(_accessLimits),
+            abi.encodeCall(IJBFundAccessLimits.payoutLimitsOf, (_projectId, 0, address(_terminal), _nativeAddress)),
+            abi.encode(limits)
+        );
+        vm.mockCall(
+            address(_accessLimits),
+            abi.encodeCall(
+                IJBFundAccessLimits.payoutLimitOf, (_projectId, 0, address(_terminal), _nativeAddress, _nativeCurrency)
+            ),
+            abi.encode(uint256(10 ether))
+        );
+
+        vm.startPrank(address(_terminal));
+        _store.recordAddedBalanceFor(_projectId, _nativeAddress, 15 ether);
+        _store.recordPayoutFor(_projectId, _nativeAddress, 8 ether, _nativeCurrency);
+        vm.stopPrank();
+        // Seven remain in the treasury and two remain available for payouts.
+        assertEq(_currentSurplusOf(18, _nativeCurrency), 5 ether);
+    }
+
     function test_GivenSurplusRequiresDecimalAdjustmentAndAccountingCurrencyMatchesTargetCurrency()
         external
         whenProjectHasBalance

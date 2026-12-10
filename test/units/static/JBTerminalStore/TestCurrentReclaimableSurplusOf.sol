@@ -90,8 +90,7 @@ contract TestCurrentReclaimableSurplusOf_Local is JBTerminalStoreSetup {
         _registerContext(JBAccountingContext({token: address(_token), decimals: 18, currency: _currency}));
 
         // No balance set — surplus is 0.
-        JBCurrencyAmount[] memory _emptyLimits = new JBCurrencyAmount[](0);
-        _mockSurplusInfra(0, _emptyLimits);
+        vm.expectCall(address(rulesets), abi.encodeCall(IJBRulesets.currentOf, (_projectId)));
 
         IJBTerminal[] memory _terminals = new IJBTerminal[](1);
         _terminals[0] = _terminal;
@@ -450,8 +449,7 @@ contract TestCurrentReclaimableSurplusOf_Local is JBTerminalStoreSetup {
         _terminals[0] = _terminal;
         mockExpect(address(directory), abi.encodeCall(IJBDirectory.terminalsOf, (_projectId)), abi.encode(_terminals));
 
-        JBCurrencyAmount[] memory _emptyLimits = new JBCurrencyAmount[](0);
-        _mockSurplusInfra(0, _emptyLimits);
+        vm.expectCall(address(rulesets), abi.encodeCall(IJBRulesets.currentOf, (_projectId)));
 
         uint256 reclaimable = _store.currentTotalReclaimableSurplusOf(_projectId, _tokenCount, 18, _currency);
         assertEq(0, reclaimable);
